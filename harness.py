@@ -12,28 +12,31 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""PE-Gate Harness v2.5: Contract-Planned, Pre-Flight Audited, Fresh-Context Verified.
+"""PE-Gate Harness v2.6: Contract-Planned, Pre-Flight Audited, Fresh-Context Verified.
 
 Four-stage, model-agnostic engineering harness built for Physical-Engineering's
 Last Exam (PLE) over `taskbridge`:
 
-1. Contract Planner (read-only + least-privilege read-only MCP):
-   Inspects workspace files and extracts an Engineering Contract listing exact
-   deliverable paths, formats, governing hard constraints (G=1 safety/code
-   gates), calculation methods, and independent verification checks.
+1. Contract Planner (read-only + least-privilege read-only MCP + turn cap):
+   Briefly inspects workspace layout and primary inputs without solving, and
+   extracts an Engineering Contract listing exact deliverable paths, formats,
+   governing hard constraints (G=1 safety/code gates), calculation methods,
+   and independent verification checks.
 2. Originator / Worker (full tools + Hybrid Direct/Catalog MCP + Anti-Premature-Exit Gate):
    Executes calculations via code, checkpoints a valid minimum-viable
    deliverable package before deep optimization, guards against binary
    `write_file`/`edit_file` corruption, protocol NUL-byte errors, no-op
-   `edit_file` thrashing, and repeated failing tool loops (`[HARNESS LOOP BREAKER]`),
-   and enforces a deterministic Deliverable-Presence & Unfinished-Intent Gate
-   so the agent cannot silently abandon a task with zero deliverables.
+   `edit_file` thrashing, and consecutive/alternating/same-binary failing tool
+   loops (`[HARNESS LOOP BREAKER]` + missing-binary Python stdlib hints), and
+   enforces a deterministic Deliverable-Presence & Unfinished-Intent Gate so
+   the agent cannot silently abandon a task with zero deliverables.
 3. Deterministic Zero-Write Pre-Flight Container Audit (0 model tokens):
-   Runs a zero-disk-write container audit over contracted deliverables:
-   existence, non-zero bytes, ZIP/DOCX/XLSX integrity & zero-byte members,
-   Excel formula-error (#REF!, #DIV/0!, #VALUE!, #NAME?, #N/A, #NUM!, #NULL!,
-   #SPILL!, #CALC!) and uncached-formula scans both standalone and inside ZIPs,
-   DOCX body+header+footer XML run-joined placeholder scans, nested ZIP
+   Runs a shell-safe base64-encoded zero-disk-write container audit over
+   contracted + instruction-specified deliverables: existence, non-zero bytes,
+   ZIP/DOCX/XLSX integrity & zero-byte members, Excel formula-error (#REF!,
+   #DIV/0!, #VALUE!, #NAME?, #N/A, #NUM!, #NULL!, #SPILL!, #CALC!) and
+   uncached-formula scans both standalone and inside ZIPs, DOCX
+   body+header+footer XML run-joined placeholder scans, nested ZIP
    JSON/CSV/PY/PDF/IFC/DXF checks, in-memory Python syntax compilation (no
    `__pycache__` pollution), plus structural JSON Pre-Flight VETO of erroneous
    Checker `PASS` verdicts whenever hard structural defects remain.
@@ -53,12 +56,14 @@ Ollama `gemma3:4b`, `qwen2.5vl:7b`). Zero task-specific hard-coding.
 from __future__ import annotations
 
 import asyncio
+import base64
 import dataclasses
 import json
 import os
 import posixpath
 import re
 import shlex
+import zlib
 from typing import Any, Awaitable, Callable
 
 import taskbridge
@@ -80,6 +85,7 @@ PLAN_SHARE = float(os.environ.get("PE_GATE_PLAN_SHARE", "0.10"))
 CHECK_SHARE = float(os.environ.get("PE_GATE_CHECK_SHARE", "0.28"))
 MIN_STEP_SEC = int(os.environ.get("PE_GATE_MIN_STEP_SEC", "120"))
 MAX_FIX_ROUNDS = int(os.environ.get("PE_GATE_MAX_FIX_ROUNDS", "2"))
+PLANNER_MAX_TURNS = int(os.environ.get("PE_GATE_PLANNER_MAX_TURNS", "12"))
 
 # Hybrid MCP exposure thresholds (mirrors PLE protocol's ~500 KB catalog note
 # and OpenAI's 128-function limit).
@@ -189,14 +195,14 @@ WRAP_UP_MSG = {
 }
 
 PLANNER_SYSTEM = """You are a senior licensed Professional Engineer (PE) scoping a task in an isolated Linux container with no internet access (bash starts in {workdir}).{mcp_note}
-Inspect the task files and any read-only MCP services, but DO NOT create, modify, or delete any file or remote record.
+Scope ONLY: inspect workspace layout, primary input files, and read-only MCP services briefly, then promptly emit the Engineering Contract. DO NOT solve the task, run full engineering calculations, create, modify, or delete any file or remote record during planning.
 
 Reply with a concise, actionable Engineering Contract using these exact headings:
 
 ## DELIVERABLES
 List ONLY standalone required output files that must exist directly on disk, each on its own bullet line starting with its exact absolute container path:
-- /exact/path/to/file.ext | format | required contents/schema
-(Do NOT list internal archive members that only live inside a .zip unless also required standalone on disk. If the task also expects a substantive final message or database/MCP action, note that separately.)
+- <absolute_container_path> | format | required contents/schema
+(Replace `<absolute_container_path>` with real container paths from the task; do NOT list internal archive members that only live inside a .zip unless also required standalone on disk. If the task also expects a substantive final message or database/MCP action, note that separately.)
 
 ## HARD_CONSTRAINTS
 List every safety, feasibility, code, unit, schema, licensing, and archive-structure requirement whose violation would fail an engineering review (G=0 hard-constraint cliff).
@@ -650,7 +656,7 @@ def extract_deliverable_paths(
       return
     if p.endswith("/") or "*" in p or "{" in p or "}" in p:
       return
-    if p.startswith(("http://", "https://")):
+    if p.startswith(("http://", "https://", "/exact/path/to/")):
       return
     leaf = p.rsplit("/", 1)[-1]
     if "." not in leaf or leaf.startswith(".") or leaf.endswith("."):
@@ -686,8 +692,10 @@ def extract_deliverable_paths(
       for match in re.findall(r"(?<![A-Za-z0-9._\-])(/[A-Za-z0-9._/\-]+)", line):
         _add(match)
 
-  # 2) Fallback: explicit output/submission file paths in the raw instruction
-  if not found and instruction_text:
+  # 2) Always union explicit output/submission/deliverable file paths from the raw
+  # instruction so Planner omissions (e.g., listing ZIP members instead of the
+  # outer .zip) never bypass the Pre-Exit Gate or Pre-Flight Audit.
+  if instruction_text:
     for match in re.findall(
         r"(/[A-Za-z0-9._/\-]*(?:output|submission|deliverable)[A-Za-z0-9._/\-]*\.[A-Za-z0-9]{1,8})",
         instruction_text,
@@ -1204,6 +1212,19 @@ def preflight_has_hard_defects(audit_report: str) -> bool:
   return bool(parse_preflight_defects(audit_report))
 
 
+_PREFLIGHT_ZB64 = base64.b64encode(
+    zlib.compress(PREFLIGHT_SCRIPT.encode("utf-8"), level=9)
+).decode("ascii")
+
+
+def _preflight_runner() -> str:
+  """Returns a compact, shell-safe ASCII one-liner executing PREFLIGHT_SCRIPT."""
+  return (
+      'import base64,zlib;exec(zlib.decompress('
+      f'base64.b64decode("{_PREFLIGHT_ZB64}")).decode())'
+  )
+
+
 async def preflight_audit(
     session: taskbridge.Session, paths: list[str]
 ) -> str:
@@ -1211,7 +1232,7 @@ async def preflight_audit(
   if not paths:
     return "Pre-Flight Audit: no explicit file paths extracted from contract."
   quoted = " ".join(shlex.quote(p) for p in paths)
-  cmd = f"python3 -B -c {shlex.quote(PREFLIGHT_SCRIPT)} {quoted}"
+  cmd = f"python3 -B -c {shlex.quote(_preflight_runner())} {quoted}"
   try:
     res = await session.exec(cmd, timeout_sec=60)
     out = (res.get("output") or "").strip()
@@ -1501,32 +1522,93 @@ OFFLINE_NET_CMD_RE = re.compile(
     r"\b(?:curl|wget|apt(?:-get)?|pip3?\s+install|yum|apk|npm\s+install)\b",
     re.I,
 )
+CMD_NOT_FOUND_RE = re.compile(r"command not found|exit code 127\b", re.I)
+
+
+def _bash_binary_head(args_json: str) -> str:
+  """Extracts the primary executable name from a serialized bash tool argument."""
+  try:
+    cmd = str(json.loads(args_json).get("command") or "").strip()
+  except (ValueError, AttributeError):
+    cmd = ""
+  if not cmd:
+    return ""
+  # Skip leading `cd ... &&` or env assignments to identify the real command
+  parts = re.split(r"\s*(?:&&|\|\||;)\s*", cmd)
+  for seg in parts:
+    toks = seg.strip().split()
+    if not toks:
+      continue
+    if toks[0] in ("cd", "export", "mkdir"):
+      continue
+    return posixpath.basename(toks[0].strip("'\""))
+  return posixpath.basename(cmd.split()[0].strip("'\""))
 
 
 def _loop_breaker_hint(
-    name: str, args_json: str, content: str, repeat_streak: int
+    name: str,
+    args_json: str,
+    content: str,
+    repeat_streak: int,
+    *,
+    read_only: bool = False,
+    same_bin_fails: int = 0,
 ) -> str:
-  """Returns a concise loop-breaking diagnostic when identical calls repeat."""
-  if repeat_streak < 2:
-    return ""
-  tips = [
-      f"You called `{name}` with identical arguments {repeat_streak} times in"
-      " a row. Do NOT repeat the exact same call again; change strategy."
-  ]
+  """Returns concise loop-breaking and missing-tool diagnostics."""
+  tips: list[str] = []
+  triggered_loop = repeat_streak >= 2 or same_bin_fails >= 3
+
+  if repeat_streak >= 2:
+    tips.append(
+        f"You called `{name}` with identical arguments {repeat_streak} times"
+        " recently. Do NOT repeat the same call; change strategy."
+    )
+  elif same_bin_fails >= 3:
+    bhead = _bash_binary_head(args_json) or "bash"
+    tips.append(
+        f"`{bhead}` failed {same_bin_fails} times recently. Stop retrying"
+        " variations of this failing command and switch approaches."
+    )
+
   if name == "bash":
     if OFFLINE_NET_CMD_RE.search(args_json):
+      if triggered_loop or "exit code 0" not in content:
+        tips.append(
+            "This container has NO internet access (egress=none): apt/curl/"
+            "wget/pip install will always fail. Use already-installed Python 3"
+            " stdlib/packages (zipfile, tarfile, openpyxl, python-docx, etc.)"
+            " instead."
+        )
+    if CMD_NOT_FOUND_RE.search(content):
       tips.append(
-          "This container has NO internet access (egress=none): apt/curl/wget/"
-          "pip install will always fail. Use already-installed Python stdlib/"
-          "packages (zipfile, openpyxl, python-docx, etc.) instead."
+          "Binary not installed in container (and egress=none); use Python 3"
+          " stdlib or installed packages (e.g. `python3` with `zipfile`,"
+          " `tarfile`, `json`, `csv`, `openpyxl`, `python-docx`) instead."
       )
     if "SyntaxError" in content and "-c" in args_json:
-      tips.append(
-          "Multi-line Python loops/blocks fail in single-line `python3 -c`;"
-          " write a script file with `write_file` (e.g. `/tmp/run.py`) and"
-          " execute `python3 /tmp/run.py`."
-      )
-  return "\n[HARNESS LOOP BREAKER] " + " ".join(tips)
+      if read_only:
+        tips.append(
+            "You are in a read-only role (`write_file` is unavailable): use a"
+            " simpler read-only `read_file` / `bash` command or emit your"
+            " concise contract/verdict now."
+        )
+      else:
+        tips.append(
+            "Multi-line Python loops/blocks fail in single-line `python3 -c`;"
+            " write a script file with `write_file` (e.g. `/tmp/run.py`) and"
+            " execute `python3 /tmp/run.py`."
+        )
+
+  if read_only and triggered_loop:
+    tips.append(
+        "Read-only role reminder: do NOT attempt to solve or create files here"
+        " — emit your concise contract or verification verdict now."
+    )
+
+  if not tips:
+    return ""
+  tag = "[HARNESS LOOP BREAKER]" if triggered_loop else "[HARNESS HINT]"
+  return f"\n{tag} " + " ".join(tips)
 
 
 async def run_agent(
@@ -1540,6 +1622,7 @@ async def run_agent(
     final: bool = False,
     deliverable_paths: list[str] | None = None,
     wrap_up_cap: float = WRAP_UP_SEC,
+    max_tool_turns: int | None = None,
     compat: ModelCompatState | None = None,
     chat_fn: ChatFn | None = None,
     model: str | None = None,
@@ -1553,14 +1636,15 @@ async def run_agent(
     compat = ModelCompatState(effort=eff)
   call_model = chat_fn or _default_chat
 
-  nudges, gate_nudges, head = 0, 0, ""
+  nudges, gate_nudges, head, tool_turns = 0, 0, "", 0
   waits = iter(retry_waits)
-  last_call_sig: tuple[str, str] | None = None
-  repeat_streak = 0
+  recent_sigs: list[tuple[str, str]] = []
+  recent_failed_bins: list[str] = []
 
   while True:
     left = session.time_left()
-    wrap_up = left is not None and left < until
+    hit_turn_cap = max_tool_turns is not None and tool_turns >= max_tool_turns
+    wrap_up = hit_turn_cap or (left is not None and left < until)
     if wrap_up and messages[-1:] != [WRAP_UP_MSG]:
       messages.append(dict(WRAP_UP_MSG))
 
@@ -1711,6 +1795,33 @@ async def run_agent(
       return vis_text
 
     nudges, head = 0, ""
+    tool_turns += 1
+
+    def _record_and_hint(fn_obj: dict[str, Any], out_text: str) -> str:
+      sig = (str(fn_obj.get("name") or ""), str(fn_obj.get("arguments") or ""))
+      recent_sigs.append(sig)
+      if len(recent_sigs) > 6:
+        del recent_sigs[:-6]
+      rep_count = sum(1 for s in recent_sigs if s == sig)
+      bin_fails = 0
+      if sig[0] == "bash" and not out_text.startswith("exit code 0"):
+        bhead = _bash_binary_head(sig[1])
+        if bhead:
+          recent_failed_bins.append(bhead)
+          if len(recent_failed_bins) > 6:
+            del recent_failed_bins[:-6]
+          bin_fails = sum(1 for b in recent_failed_bins if b == bhead)
+      elif sig[0] == "bash":
+        recent_failed_bins.clear()
+      return out_text + _loop_breaker_hint(
+          sig[0],
+          sig[1],
+          out_text,
+          rep_count,
+          read_only=read_only,
+          same_bin_fails=bin_fails,
+      )
+
     if prompt_calls:
       turn.pop("tool_calls", None)
       messages.append(turn)
@@ -1725,10 +1836,7 @@ async def run_agent(
             read_only=read_only,
             until=until,
         )
-        sig = (str(fn.get("name") or ""), str(fn.get("arguments") or ""))
-        repeat_streak = repeat_streak + 1 if sig == last_call_sig else 1
-        last_call_sig = sig
-        content += _loop_breaker_hint(sig[0], sig[1], content, repeat_streak)
+        content = _record_and_hint(fn, content)
         response_blocks.append(
             f"<tool_response name=\"{fn['name']}\">\n{content}\n</tool_response>"
         )
@@ -1754,10 +1862,7 @@ async def run_agent(
           read_only=read_only,
           until=until,
       )
-      sig = (str(fn.get("name") or ""), str(fn.get("arguments") or ""))
-      repeat_streak = repeat_streak + 1 if sig == last_call_sig else 1
-      last_call_sig = sig
-      content += _loop_breaker_hint(sig[0], sig[1], content, repeat_streak)
+      content = _record_and_hint(fn, content)
       messages.append({
           "role": "tool",
           "tool_call_id": call["id"],
@@ -1831,6 +1936,7 @@ async def solve(
       read_only=True,
       final=False,
       wrap_up_cap=eff_wrap_up,
+      max_tool_turns=PLANNER_MAX_TURNS,
       compat=compat,
       chat_fn=chat_fn,
       model=model_name,
