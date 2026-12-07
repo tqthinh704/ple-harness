@@ -12,26 +12,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""PE-Gate Harness v2.6: Contract-Planned, Pre-Flight Audited, Fresh-Context Verified.
+"""PE-Gate Harness v2.7: Contract-Planned, Pre-Flight Audited, Fresh-Context Verified.
 
 Four-stage, model-agnostic engineering harness built for Physical-Engineering's
 Last Exam (PLE) over `taskbridge`:
 
 1. Contract Planner (read-only + least-privilege read-only MCP + turn cap):
    Briefly inspects workspace layout and primary inputs without solving, and
-   extracts an Engineering Contract listing exact deliverable paths, formats,
+   extracts an Engineering Contract listing real deliverable paths, formats,
    governing hard constraints (G=1 safety/code gates), calculation methods,
    and independent verification checks.
 2. Originator / Worker (full tools + Hybrid Direct/Catalog MCP + Anti-Premature-Exit Gate):
    Executes calculations via code, checkpoints a valid minimum-viable
-   deliverable package before deep optimization, guards against binary
-   `write_file`/`edit_file` corruption, protocol NUL-byte errors, no-op
-   `edit_file` thrashing, and consecutive/alternating/same-binary failing tool
-   loops (`[HARNESS LOOP BREAKER]` + missing-binary Python stdlib hints), and
-   enforces a deterministic Deliverable-Presence & Unfinished-Intent Gate so
-   the agent cannot silently abandon a task with zero deliverables.
+   deliverable package before deep optimization, validates `.py`/`.json`
+   syntax in-memory immediately on `write_file`/`edit_file` (with numbered
+   context lines on error), guards against binary `write_file`/`edit_file`
+   corruption, protocol NUL-byte errors, no-op `edit_file` thrashing,
+   single-line `read_file` crawls, and consecutive/alternating/same-binary
+   failing tool loops (`[HARNESS LOOP BREAKER]` + missing-binary/offline-module
+   hints), and enforces a deterministic Deliverable-Presence & Unfinished-Intent
+   Gate so the agent cannot silently abandon a task with zero deliverables.
 3. Deterministic Zero-Write Pre-Flight Container Audit (0 model tokens):
-   Runs a shell-safe base64-encoded zero-disk-write container audit over
+   Runs a shell-safe zlib+base64 zero-disk-write container audit over
    contracted + instruction-specified deliverables: existence, non-zero bytes,
    ZIP/DOCX/XLSX integrity & zero-byte members, Excel formula-error (#REF!,
    #DIV/0!, #VALUE!, #NAME?, #N/A, #NUM!, #NULL!, #SPILL!, #CALC!) and
@@ -43,18 +45,22 @@ Last Exam (PLE) over `taskbridge`:
 4. Independent Fresh-Context PE Checker + Bounded Fix Loop (read-only):
    Starts a clean conversation with zero Worker trace to prevent shared-context
    confirmation bias, independently recomputes governing constraints and checks
-   all deliverables, and either replies `PASS` or returns numbered `[CRITICAL]`
-   / `[MAJOR]` defects for targeted remediation (up to `MAX_FIX_ROUNDS`, with
-   protected Round-2 verification budget on long tasks).
+   all deliverables (capped at `CHECKER_MAX_TURNS`), and either replies `PASS`
+   or returns numbered `[CRITICAL]` / `[MAJOR]` defects for targeted
+   remediation (up to `MAX_FIX_ROUNDS`, with protected Round-2 verification
+   budget on long tasks).
 
 Cross-model portability: native OpenAI tool calling by default, with automatic
-HTTP 400 fallback to structured `<tool_call>` prompt-based tool execution for
-open-weight models/endpoints that do not expose native function calling (e.g.,
-Ollama `gemma3:4b`, `qwen2.5vl:7b`). Zero task-specific hard-coding.
+HTTP 400 fallback to tolerant `<tool_call>` + escape-free `<write_file>`
+prompt-based tool execution (handling Python literals `True`/`False`/`None` and
+`\'` escapes via safe AST fallback) for open-weight models/endpoints that do
+not expose native function calling (e.g., Ollama `gemma3:4b`, `qwen2.5vl:7b`).
+Zero task-specific hard-coding.
 """
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import dataclasses
@@ -86,6 +92,7 @@ CHECK_SHARE = float(os.environ.get("PE_GATE_CHECK_SHARE", "0.28"))
 MIN_STEP_SEC = int(os.environ.get("PE_GATE_MIN_STEP_SEC", "120"))
 MAX_FIX_ROUNDS = int(os.environ.get("PE_GATE_MAX_FIX_ROUNDS", "2"))
 PLANNER_MAX_TURNS = int(os.environ.get("PE_GATE_PLANNER_MAX_TURNS", "12"))
+CHECKER_MAX_TURNS = int(os.environ.get("PE_GATE_CHECKER_MAX_TURNS", "24"))
 
 # Hybrid MCP exposure thresholds (mirrors PLE protocol's ~500 KB catalog note
 # and OpenAI's 128-function limit).
@@ -116,6 +123,26 @@ PROMPT_TOOL_CALL_RE = re.compile(
     r"(?:```tool_call\s*(.*?)\s*```|<tool_call>\s*(.*?)\s*</tool_call>)",
     re.S | re.I,
 )
+PROMPT_WRITE_FILE_RE = re.compile(
+    r"<write_file\s+path=[\"']([^\"'\r\n]+)[\"'](?:\s+append=[\"']?(true|false)[\"']?)?\s*>"
+    r"\r?\n?(.*?)</write_file>",
+    re.S | re.I,
+)
+PROMPT_BASH_RE = re.compile(
+    r"<bash(?:\s+command=[\"'](.*?)[\"'])?\s*>(.*?)</bash>",
+    re.S | re.I,
+)
+_STRIP_FENCE_EXTS = frozenset({
+    ".py",
+    ".json",
+    ".csv",
+    ".yaml",
+    ".yml",
+    ".sh",
+    ".sql",
+    ".toml",
+    ".xml",
+})
 
 # Binary container/document formats that must be generated via bash/Python
 # rather than plain-text `write_file` (prevents corrupting .zip/.xlsx/.docx).
@@ -200,9 +227,9 @@ Scope ONLY: inspect workspace layout, primary input files, and read-only MCP ser
 Reply with a concise, actionable Engineering Contract using these exact headings:
 
 ## DELIVERABLES
-List ONLY standalone required output files that must exist directly on disk, each on its own bullet line starting with its exact absolute container path:
-- <absolute_container_path> | format | required contents/schema
-(Replace `<absolute_container_path>` with real container paths from the task; do NOT list internal archive members that only live inside a .zip unless also required standalone on disk. If the task also expects a substantive final message or database/MCP action, note that separately.)
+List ONLY standalone required output files that must exist directly on disk, each on its own bullet line starting with its real container path copied verbatim from the task:
+- /real/container/path.ext | format | required contents/schema
+(Use ONLY real container paths from the task; do NOT invent placeholder prefixes or list internal archive members that only live inside a .zip unless also required standalone on disk. If the task also expects a substantive final message or database/MCP action, note that separately.)
 
 ## HARD_CONSTRAINTS
 List every safety, feasibility, code, unit, schema, licensing, and archive-structure requirement whose violation would fail an engineering review (G=0 hard-constraint cliff).
@@ -656,7 +683,14 @@ def extract_deliverable_paths(
       return
     if p.endswith("/") or "*" in p or "{" in p or "}" in p:
       return
-    if p.startswith(("http://", "https://", "/exact/path/to/")):
+    if p.startswith((
+        "http://",
+        "https://",
+        "/exact/",
+        "/real/",
+        "/path/to/",
+        "/your/",
+    )):
       return
     leaf = p.rsplit("/", 1)[-1]
     if "." not in leaf or leaf.startswith(".") or leaf.endswith("."):
@@ -681,15 +715,16 @@ def extract_deliverable_paths(
       stripped = line.strip()
       if not stripped:
         continue
-      # First check leading bullet item before `|` (handles relative/bold paths like `- **hello.txt** | ...`)
+      # Only scan the path column (before the first `|`) so input files cited
+      # in the description column never pollute deliverable_paths.
+      col0 = stripped.split("|", 1)[0].strip()
       lead = re.match(
           r"^(?:[-*]|\d+\.)\s+(?:\*\*|__)?`?([A-Za-z0-9._/\-]+\.[A-Za-z0-9]{1,8})`?(?:\*\*|__)?",
-          stripped,
+          col0,
       )
       if lead:
         _add(lead.group(1))
-      # Also extract any standalone absolute paths on the line (not substrings of relative paths)
-      for match in re.findall(r"(?<![A-Za-z0-9._\-])(/[A-Za-z0-9._/\-]+)", line):
+      for match in re.findall(r"(?<![A-Za-z0-9._\-])(/[A-Za-z0-9._/\-]+)", col0):
         _add(match)
 
   # 2) Always union explicit output/submission/deliverable file paths from the raw
@@ -701,7 +736,8 @@ def extract_deliverable_paths(
         instruction_text,
         re.I,
     ):
-      _add(match)
+      if "/inputs/" not in match.lower() and "/input/" not in match.lower():
+        _add(match)
   if not found and instruction_text:
     for match in re.findall(
         r"(?:file named|named|into|to)\s+`([A-Za-z0-9._/\-]+\.[A-Za-z0-9]{1,8})`",
@@ -748,6 +784,37 @@ def _format_mcp_result(res: dict[str, Any]) -> str:
   return text
 
 
+def _validate_written_text(target: str, text: str) -> str:
+  """In-memory syntax validation for written/edited `.py` and `.json` files."""
+  ext = posixpath.splitext(target)[1].lower()
+  if ext == ".py":
+    try:
+      compile(text, target, "exec")
+    except SyntaxError as exc:
+      lines = text.splitlines()
+      ln = exc.lineno or 1
+      lo = max(1, ln - 3)
+      hi = min(len(lines), ln + 3)
+      ctx = "\n".join(
+          f"{'>' if i == ln else ' '} {i:4d}: {lines[i - 1]}"
+          for i in range(lo, hi + 1)
+      )
+      return (
+          f"\n[HARNESS SYNTAX ERROR] {target} failed Python compile"
+          f" ({type(exc).__name__}: {exc.msg} at line {ln}):\n{ctx}\n"
+          "Fix the indentation/syntax error immediately before continuing."
+      )
+  elif ext == ".json":
+    try:
+      json.loads(text)
+    except ValueError as exc:
+      return (
+          f"\n[HARNESS SYNTAX ERROR] {target} is not valid JSON ({exc})."
+          " Fix the JSON syntax immediately before continuing."
+      )
+  return ""
+
+
 async def run_tool(
     session: taskbridge.Session,
     fn: dict[str, Any],
@@ -763,9 +830,10 @@ async def run_tool(
     fn["arguments"] = "{}"
     return (
         "error: malformed JSON inside <tool_call>; emit ONLY raw valid JSON"
-        " inside <tool_call>...</tool_call> with NO markdown code fences,"
-        " escape newlines as \\n and quotes as \\\", or use bash with python3"
-        " to write multi-line files."
+        " inside <tool_call>...</tool_call> with NO markdown code fences"
+        " (use true/false/null, never True/False/None or \\'). For multi-line"
+        " code/text files, use <write_file path=\"/path/to/file\">...raw"
+        " content...</write_file> without JSON escaping."
     )
   try:
     args = json.loads(fn["arguments"] or "{}")
@@ -842,9 +910,11 @@ async def run_tool(
             " with python3 (zipfile, openpyxl, python-docx, reportlab, etc.)."
         )
       append = bool(args.get("append", False))
-      size = await session.write_file(target, args["content"], append=append)
+      content_str = str(args["content"])
+      size = await session.write_file(target, content_str, append=append)
       verb = "appended to" if append else "wrote"
-      return f"{verb} {target} ({size} bytes total)"
+      warn = "" if append else _validate_written_text(target, content_str)
+      return f"{verb} {target} ({size} bytes total){warn}"
 
     if name == "edit_file":
       if read_only:
@@ -892,9 +962,10 @@ async def run_tool(
           else raw.replace(old_text, new_text, 1)
       )
       size = await session.write_file(target, updated)
+      warn = _validate_written_text(target, updated)
       return (
           f"edited {target} ({count if replace_all else 1} replacement(s),"
-          f" {size} bytes)"
+          f" {size} bytes){warn}"
       )
 
     if name == "mcp_find":
@@ -1301,19 +1372,31 @@ class ModelCompatState:
 
 def build_prompt_tools_note(tools: list[dict[str, Any]]) -> str:
   """Formats tool schemas into a compact `<tool_call>` protocol for non-tool models."""
+  has_write = any(
+      (t.get("function") or {}).get("name") == "write_file" for t in tools
+  )
   lines = [
       "\n\n## Tool-Calling Protocol (Prompt Mode)",
       "To invoke a tool, emit one or more blocks using this EXACT XML+JSON format:",
       "<tool_call>",
       '{"name": "tool_name", "arguments": {"param": "value"}}',
       "</tool_call>",
-      "Rules:",
-      "- Emit ONLY raw valid JSON inside `<tool_call>...</tool_call>`. Do NOT wrap `<tool_call>` inside markdown backtick code fences.",
-      "- Escape quotes as `\\\"` and newlines as `\\n` inside JSON strings, or use `bash` with `python3` to generate multi-line or binary files.",
-      "- After emitting tool calls, stop and wait for `<tool_response>` results.",
-      "- When you have finished this step and need NO more tools, reply normally WITHOUT any `<tool_call>` tags.",
-      "\nAvailable tools:",
   ]
+  if has_write:
+    lines.extend([
+        "To write multi-line text/code/JSON files WITHOUT JSON escaping, you may also emit:",
+        '<write_file path="/real/container/path">',
+        "...raw file content...",
+        "</write_file>",
+    ])
+  lines.extend([
+      "Rules:",
+      "- Emit ONLY raw valid JSON inside `<tool_call>...</tool_call>` (use `true`/`false`/`null`, never `True`/`False`/`None` or `\\'`). Do NOT wrap `<tool_call>` inside markdown backtick code fences.",
+      "- Use `<write_file path=\"...\">...</write_file>` (or `bash` with `python3`) for multi-line files; always use `bash` with `python3` for binary formats (.zip, .xlsx, .docx, .pdf).",
+      "- After emitting tool calls, stop and wait for `<tool_response>` results.",
+      "- When you have finished this step and need NO more tools, reply normally WITHOUT any `<tool_call>` or `<write_file>` tags.",
+      "\nAvailable tools:",
+  ])
   for t in tools:
     fn = t.get("function") or {}
     name = fn.get("name", "")
@@ -1329,25 +1412,63 @@ def build_prompt_tools_note(tools: list[dict[str, Any]]) -> str:
   return "\n".join(lines)
 
 
+def _sanitize_prompt_json(text: str) -> str:
+  """Fixes common non-strict JSON quirks emitted by small open-weight models."""
+  # 1. Invalid `\'` JSON escape inside double-quoted strings -> `'`
+  fixed = re.sub(r"(?<!\\)\\'", "'", text)
+  # 2. Unquoted Python literals as JSON values -> lowercase JSON literals
+  fixed = re.sub(r"(:\s*)None\b", r"\1null", fixed)
+  fixed = re.sub(r"(:\s*)True\b", r"\1true", fixed)
+  fixed = re.sub(r"(:\s*)False\b", r"\1false", fixed)
+  return fixed
+
+
 def _parse_json_object(raw_block: str) -> Any:
-  """Parses a JSON object from a prompt tool-call block with balanced-brace fallback."""
+  """Parses a JSON object from a prompt tool-call block with tolerant fallbacks."""
   try:
     return json.loads(raw_block, strict=False)
   except ValueError:
-    start = raw_block.find("{")
-    if start != -1:
-      obj, _ = json.JSONDecoder(strict=False).raw_decode(raw_block, start)
-      return obj
-    raise
+    pass
+  start = raw_block.find("{")
+  if start == -1:
+    raise ValueError("no JSON object found")
+  dec = json.JSONDecoder(strict=False)
+  try:
+    obj, _ = dec.raw_decode(raw_block, start)
+    return obj
+  except ValueError:
+    pass
+  sanitized = _sanitize_prompt_json(raw_block[start:])
+  try:
+    obj, _ = dec.raw_decode(sanitized, 0)
+    return obj
+  except ValueError:
+    pass
+  # Final safe fallback: pure AST literal evaluation (handles single quotes,
+  # trailing commas, and Python None/True/False without executing any code).
+  end = raw_block.rfind("}")
+  if end > start:
+    py_cand = raw_block[start : end + 1]
+    py_cand = re.sub(r"(:\s*)null\b", r"\1None", py_cand)
+    py_cand = re.sub(r"(:\s*)true\b", r"\1True", py_cand)
+    py_cand = re.sub(r"(:\s*)false\b", r"\1False", py_cand)
+    try:
+      obj = ast.literal_eval(py_cand)
+      if isinstance(obj, dict):
+        return obj
+    except (SyntaxError, ValueError):
+      pass
+  raise ValueError("malformed JSON object")
 
 
 def parse_prompt_tool_calls(
     text: str,
 ) -> tuple[str, list[dict[str, Any]]]:
-  """Extracts `<tool_call>...</tool_call>` blocks and returns `(remaining_text, tool_calls)`."""
-  calls: list[dict[str, Any]] = []
-  idx = 0
-  for match in PROMPT_TOOL_CALL_RE.finditer(text or ""):
+  """Extracts `<tool_call>` and `<write_file>` blocks in order and returns `(remaining_text, tool_calls)`."""
+  ordered: list[tuple[int, dict[str, Any]]] = []
+  src = text or ""
+
+  for match in PROMPT_TOOL_CALL_RE.finditer(src):
     raw_block = (match.group(1) or match.group(2) or "").strip()
     for _ in range(3):
       raw_block = re.sub(
@@ -1356,16 +1477,31 @@ def parse_prompt_tool_calls(
       raw_block = re.sub(
           r"^<tool_call>\s*|\s*</tool_call>$", "", raw_block, flags=re.I
       ).strip()
-    idx += 1
-    call_id = f"ptc_{idx}"
+    bm = PROMPT_BASH_RE.fullmatch(raw_block)
+    if bm:
+      bcmd = (bm.group(1) or bm.group(2) or "").strip()
+      if bcmd:
+        ordered.append((
+            match.start(),
+            {
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "arguments": json.dumps({"command": bcmd}, ensure_ascii=False),
+                },
+            },
+        ))
+        continue
     try:
       obj = _parse_json_object(raw_block)
     except ValueError:
-      calls.append({
-          "id": call_id,
-          "type": "function",
-          "function": {"name": "invalid_json", "arguments": raw_block},
-      })
+      ordered.append((
+          match.start(),
+          {
+              "type": "function",
+              "function": {"name": "invalid_json", "arguments": raw_block},
+          },
+      ))
       continue
     if isinstance(obj, dict) and isinstance(obj.get("name"), str):
       raw_args = obj.get("arguments", {})
@@ -1374,18 +1510,70 @@ def parse_prompt_tool_calls(
           if isinstance(raw_args, str)
           else json.dumps(raw_args, ensure_ascii=False)
       )
-      calls.append({
-          "id": call_id,
-          "type": "function",
-          "function": {"name": obj["name"], "arguments": arg_str},
-      })
+      ordered.append((
+          match.start(),
+          {
+              "type": "function",
+              "function": {"name": obj["name"], "arguments": arg_str},
+          },
+      ))
     else:
-      calls.append({
-          "id": call_id,
-          "type": "function",
-          "function": {"name": "invalid_tool_call", "arguments": raw_block},
-      })
-  cleaned = PROMPT_TOOL_CALL_RE.sub("", text or "").strip()
+      ordered.append((
+          match.start(),
+          {
+              "type": "function",
+              "function": {"name": "invalid_tool_call", "arguments": raw_block},
+          },
+      ))
+
+  for match in PROMPT_WRITE_FILE_RE.finditer(src):
+    wpath = match.group(1).strip()
+    wappend = (match.group(2) or "").lower() == "true"
+    wcontent = match.group(3)
+    if posixpath.splitext(wpath)[1].lower() in _STRIP_FENCE_EXTS:
+      fm = re.match(
+          r"^\s*```[a-zA-Z0-9_-]*\r?\n(.*?)\r?\n```\s*$", wcontent, re.S
+      )
+      if fm:
+        wcontent = fm.group(1)
+    ordered.append((
+        match.start(),
+        {
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "arguments": json.dumps(
+                    {"path": wpath, "content": wcontent, "append": wappend},
+                    ensure_ascii=False,
+                ),
+            },
+        },
+    ))
+
+  # Also accept standalone `<bash>` tags outside `<tool_call>` blocks
+  no_tc_src = PROMPT_TOOL_CALL_RE.sub(lambda m: " " * len(m.group(0)), src)
+  for match in PROMPT_BASH_RE.finditer(no_tc_src):
+    bcmd = (match.group(1) or match.group(2) or "").strip()
+    if bcmd:
+      ordered.append((
+          match.start(),
+          {
+              "type": "function",
+              "function": {
+                  "name": "bash",
+                  "arguments": json.dumps({"command": bcmd}, ensure_ascii=False),
+              },
+          },
+      ))
+
+  ordered.sort(key=lambda item: item[0])
+  calls = [
+      {"id": f"ptc_{i}", **entry}
+      for i, (_, entry) in enumerate(ordered, 1)
+  ]
+  cleaned = PROMPT_TOOL_CALL_RE.sub("", src)
+  cleaned = PROMPT_WRITE_FILE_RE.sub("", cleaned)
+  cleaned = PROMPT_BASH_RE.sub("", cleaned).strip()
   return cleaned, calls
 
 
@@ -1400,7 +1588,7 @@ def with_prompt_tools(
     return messages
   out = [dict(m) for m in messages]
   note = (
-      "\n\nTime is up for this step: do NOT emit `<tool_call>` blocks."
+      "\n\nTime is up for this step: do NOT emit `<tool_call>` or `<write_file>` blocks."
       if wrap_up
       else build_prompt_tools_note(tools)
   )
@@ -1580,10 +1768,22 @@ def _loop_breaker_hint(
             " instead."
         )
     if CMD_NOT_FOUND_RE.search(content):
+      if re.search(r"/(?:usr|bin|opt|local)/[^\s\"']*python", args_json):
+        tips.append(
+            "Hardcoded Python path not found in this container; invoke plain"
+            " `python3` via PATH (or check `command -v python3`)."
+        )
+      else:
+        tips.append(
+            "Binary not installed in container (and egress=none); use Python 3"
+            " stdlib or installed packages (e.g. `python3` with `zipfile`,"
+            " `tarfile`, `json`, `csv`, `openpyxl`, `python-docx`) instead."
+        )
+    if "ModuleNotFoundError" in content or "ImportError" in content:
       tips.append(
-          "Binary not installed in container (and egress=none); use Python 3"
-          " stdlib or installed packages (e.g. `python3` with `zipfile`,"
-          " `tarfile`, `json`, `csv`, `openpyxl`, `python-docx`) instead."
+          "Python module not installed in this offline container"
+          " (egress=none); use Python 3 stdlib (`zipfile`, `xml.etree`, `csv`,"
+          " `json`, `math`) or check available packages."
       )
     if "SyntaxError" in content and "-c" in args_json:
       if read_only:
@@ -1640,6 +1840,8 @@ async def run_agent(
   waits = iter(retry_waits)
   recent_sigs: list[tuple[str, str]] = []
   recent_failed_bins: list[str] = []
+  tiny_read_path = ""
+  tiny_read_streak = 0
 
   while True:
     left = session.time_left()
@@ -1798,12 +2000,43 @@ async def run_agent(
     tool_turns += 1
 
     def _record_and_hint(fn_obj: dict[str, Any], out_text: str) -> str:
+      nonlocal tiny_read_path, tiny_read_streak
       sig = (str(fn_obj.get("name") or ""), str(fn_obj.get("arguments") or ""))
       recent_sigs.append(sig)
       if len(recent_sigs) > 6:
         del recent_sigs[:-6]
       rep_count = sum(1 for s in recent_sigs if s == sig)
       bin_fails = 0
+      extra_hint = ""
+      if sig[0] == "read_file":
+        try:
+          rargs = json.loads(sig[1] or "{}")
+          rpath = str(rargs.get("path") or "")
+          s_ln = rargs.get("start_line")
+          e_ln = rargs.get("end_line")
+          if (
+              isinstance(s_ln, int)
+              and isinstance(e_ln, int)
+              and (e_ln - s_ln) <= 2
+              and rpath
+          ):
+            if rpath == tiny_read_path:
+              tiny_read_streak += 1
+            else:
+              tiny_read_path, tiny_read_streak = rpath, 1
+            if tiny_read_streak >= 3:
+              extra_hint = (
+                  f"\n[HARNESS HINT] You read `{rpath}` {tiny_read_streak} times"
+                  " in tiny 1-3 line slices. Omit `start_line`/`end_line` (or"
+                  " pass a wide range like 1-200) to inspect the file in one"
+                  " call."
+              )
+          else:
+            tiny_read_path, tiny_read_streak = "", 0
+        except (ValueError, TypeError):
+          tiny_read_path, tiny_read_streak = "", 0
+      else:
+        tiny_read_path, tiny_read_streak = "", 0
       if sig[0] == "bash" and not out_text.startswith("exit code 0"):
         bhead = _bash_binary_head(sig[1])
         if bhead:
@@ -1813,13 +2046,17 @@ async def run_agent(
           bin_fails = sum(1 for b in recent_failed_bins if b == bhead)
       elif sig[0] == "bash":
         recent_failed_bins.clear()
-      return out_text + _loop_breaker_hint(
-          sig[0],
-          sig[1],
-          out_text,
-          rep_count,
-          read_only=read_only,
-          same_bin_fails=bin_fails,
+      return (
+          out_text
+          + extra_hint
+          + _loop_breaker_hint(
+              sig[0],
+              sig[1],
+              out_text,
+              rep_count,
+              read_only=read_only,
+              same_bin_fails=bin_fails,
+          )
       )
 
     if prompt_calls:
@@ -2000,6 +2237,7 @@ async def solve(
         read_only=True,
         final=False,
         wrap_up_cap=eff_wrap_up,
+        max_tool_turns=CHECKER_MAX_TURNS,
         compat=compat,
         chat_fn=chat_fn,
         model=model_name,
