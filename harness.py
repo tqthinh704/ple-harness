@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""PE-Gate Harness v2.1: Contract-Planned, Pre-Flight Audited, Fresh-Context Verified.
+"""PE-Gate Harness v2.3: Contract-Planned, Pre-Flight Audited, Fresh-Context Verified.
 
 Four-stage, model-agnostic engineering harness built for Physical-Engineering's
 Last Exam (PLE) over `taskbridge`:
@@ -39,8 +39,10 @@ Last Exam (PLE) over `taskbridge`:
    all deliverables, and either replies `PASS` or returns numbered `[CRITICAL]`
    / `[MAJOR]` defects for targeted remediation (up to `MAX_FIX_ROUNDS`).
 
-Zero task-specific hard-coding; compatible with all 11 `google-cloud/*` models
-and local OpenAI-compatible endpoints (e.g., Ollama `qwen3:8b`, `gemma3:4b`).
+Cross-model portability: native OpenAI tool calling by default, with automatic
+HTTP 400 fallback to structured `<tool_call>` prompt-based tool execution for
+open-weight models/endpoints that do not expose native function calling (e.g.,
+Ollama `gemma3:4b`, `qwen2.5vl:7b`). Zero task-specific hard-coding.
 """
 
 from __future__ import annotations
@@ -92,6 +94,35 @@ UNSUPPORTED_PARAM = re.compile(
     r"|not (?:allowed|permitted)|extra (?:inputs|fields)|unexpected",
     re.I,
 )
+
+NO_TOOLS_RE = re.compile(
+    r"does not support tools|tool[ _-]?(?:use|call|calling)s?\b[^.]{0,40}"
+    r"(?:not supported|unsupported)|tools?\b[^.]{0,40}(?:not supported|unsupported)",
+    re.I,
+)
+
+PROMPT_TOOL_CALL_RE = re.compile(
+    r"(?:```tool_call\s*(.*?)\s*```|<tool_call>\s*(.*?)\s*</tool_call>)",
+    re.S | re.I,
+)
+
+# Binary container/document formats that must be generated via bash/Python
+# rather than plain-text `write_file` (prevents corrupting .zip/.xlsx/.docx).
+BINARY_WRITE_EXTS = frozenset({
+    ".zip",
+    ".xlsx",
+    ".xlsm",
+    ".docx",
+    ".pptx",
+    ".pdf",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".tar",
+    ".gz",
+    ".7z",
+})
 
 # Heuristic patterns indicating a short reply that stopped mid-investigation
 # rather than concluding a finished task (e.g. "Let me check API access.").
@@ -158,9 +189,9 @@ Inspect the task files and any read-only MCP services, but DO NOT create, modify
 Reply with a concise, actionable Engineering Contract using these exact headings:
 
 ## DELIVERABLES
-List every required output file on its own bullet line starting with its exact absolute container path:
+List ONLY standalone required output files that must exist directly on disk, each on its own bullet line starting with its exact absolute container path:
 - /exact/path/to/file.ext | format | required contents/schema
-(If the task also expects a substantive final message or database/MCP action, note that separately.)
+(Do NOT list internal archive members that only live inside a .zip unless also required standalone on disk. If the task also expects a substantive final message or database/MCP action, note that separately.)
 
 ## HARD_CONSTRAINTS
 List every safety, feasibility, code, unit, schema, licensing, and archive-structure requirement whose violation would fail an engineering review (G=0 hard-constraint cliff).
@@ -693,6 +724,14 @@ async def run_tool(
   """Executes one tool call against the container or an MCP server."""
   name = str(fn.get("name") or "").split("<|")[0].strip()
   fn["name"] = name
+  if name == "invalid_json":
+    fn["arguments"] = "{}"
+    return (
+        "error: malformed JSON inside <tool_call>; emit ONLY raw valid JSON"
+        " inside <tool_call>...</tool_call> with NO markdown code fences,"
+        " escape newlines as \\n and quotes as \\\", or use bash with python3"
+        " to write multi-line files."
+    )
   try:
     args = json.loads(fn["arguments"] or "{}")
     if not isinstance(args, dict):
@@ -735,6 +774,10 @@ async def run_tool(
       raw = raw_bytes.decode("utf-8", "replace")
       start = args.get("start_line")
       end = args.get("end_line")
+      if isinstance(start, str) and start.strip().isdigit():
+        start = int(start.strip())
+      if isinstance(end, str) and end.strip().isdigit():
+        end = int(end.strip())
       if isinstance(start, int) or isinstance(end, int):
         lines = raw.splitlines(keepends=True)
         lo = max(1, start) - 1 if isinstance(start, int) else 0
@@ -747,6 +790,13 @@ async def run_tool(
       if read_only:
         return "error: write_file is not allowed in read-only role"
       target = resolve_path(args["path"], session.workdir)
+      ext = posixpath.splitext(target)[1].lower()
+      if ext in BINARY_WRITE_EXTS:
+        return (
+            f"error: {target} is a binary archive/document format ({ext});"
+            " do NOT use write_file on binary formats — generate it via bash"
+            " with python3 (zipfile, openpyxl, python-docx, reportlab, etc.)."
+        )
       append = bool(args.get("append", False))
       size = await session.write_file(target, args["content"], append=append)
       verb = "appended to" if append else "wrote"
@@ -1014,9 +1064,13 @@ class ModelCompatState:
   token_limit_param: str = "max_completion_tokens"
   max_output_tokens: int = MAX_OUTPUT_TOKENS
   effort: str | None = None
+  tools_mode: str = "native"
 
   def adapt_bad_request(self, error_text: str) -> bool:
     """Adapts request parameters when a provider returns HTTP 400."""
+    if self.tools_mode == "native" and NO_TOOLS_RE.search(error_text):
+      self.tools_mode = "prompt"
+      return True
     if (
         self.token_limit_param == "max_completion_tokens"
         and "max_completion_tokens" in error_text
@@ -1025,7 +1079,10 @@ class ModelCompatState:
       self.token_limit_param = "max_tokens"
       return True
     if self.effort is not None and re.search(
-        r"reasoning[._]effort", error_text, re.I
+        r"reasoning[._]effort|does not support thinking"
+        r"|thinking\b[^.]{0,30}(?:not supported|unsupported)",
+        error_text,
+        re.I,
     ):
       self.effort = None
       return True
@@ -1053,6 +1110,118 @@ class ModelCompatState:
     return False
 
 
+def build_prompt_tools_note(tools: list[dict[str, Any]]) -> str:
+  """Formats tool schemas into a compact `<tool_call>` protocol for non-tool models."""
+  lines = [
+      "\n\n## Tool-Calling Protocol (Prompt Mode)",
+      "To invoke a tool, emit one or more blocks using this EXACT XML+JSON format:",
+      "<tool_call>",
+      '{"name": "tool_name", "arguments": {"param": "value"}}',
+      "</tool_call>",
+      "Rules:",
+      "- Emit ONLY raw valid JSON inside `<tool_call>...</tool_call>`. Do NOT wrap `<tool_call>` inside markdown backtick code fences.",
+      "- Escape quotes as `\\\"` and newlines as `\\n` inside JSON strings, or use `bash` with `python3` to generate multi-line or binary files.",
+      "- After emitting tool calls, stop and wait for `<tool_response>` results.",
+      "- When you have finished this step and need NO more tools, reply normally WITHOUT any `<tool_call>` tags.",
+      "\nAvailable tools:",
+  ]
+  for t in tools:
+    fn = t.get("function") or {}
+    name = fn.get("name", "")
+    desc = (fn.get("description") or "").strip()
+    params = fn.get("parameters") or {}
+    props = params.get("properties") or {}
+    req = set(params.get("required") or [])
+    arg_parts = [
+        f"{k}{'*' if k in req else ''}:{v.get('type', 'any')}"
+        for k, v in props.items()
+    ]
+    lines.append(f"- `{name}({', '.join(arg_parts)})`: {desc}")
+  return "\n".join(lines)
+
+
+def _parse_json_object(raw_block: str) -> Any:
+  """Parses a JSON object from a prompt tool-call block with balanced-brace fallback."""
+  try:
+    return json.loads(raw_block, strict=False)
+  except ValueError:
+    start = raw_block.find("{")
+    if start != -1:
+      obj, _ = json.JSONDecoder(strict=False).raw_decode(raw_block, start)
+      return obj
+    raise
+
+
+def parse_prompt_tool_calls(
+    text: str,
+) -> tuple[str, list[dict[str, Any]]]:
+  """Extracts `<tool_call>...</tool_call>` blocks and returns `(remaining_text, tool_calls)`."""
+  calls: list[dict[str, Any]] = []
+  idx = 0
+  for match in PROMPT_TOOL_CALL_RE.finditer(text or ""):
+    raw_block = (match.group(1) or match.group(2) or "").strip()
+    for _ in range(3):
+      raw_block = re.sub(
+          r"^```[a-zA-Z0-9_-]*\s*|\s*```$", "", raw_block
+      ).strip()
+      raw_block = re.sub(
+          r"^<tool_call>\s*|\s*</tool_call>$", "", raw_block, flags=re.I
+      ).strip()
+    idx += 1
+    call_id = f"ptc_{idx}"
+    try:
+      obj = _parse_json_object(raw_block)
+    except ValueError:
+      calls.append({
+          "id": call_id,
+          "type": "function",
+          "function": {"name": "invalid_json", "arguments": raw_block},
+      })
+      continue
+    if isinstance(obj, dict) and isinstance(obj.get("name"), str):
+      raw_args = obj.get("arguments", {})
+      arg_str = (
+          raw_args
+          if isinstance(raw_args, str)
+          else json.dumps(raw_args, ensure_ascii=False)
+      )
+      calls.append({
+          "id": call_id,
+          "type": "function",
+          "function": {"name": obj["name"], "arguments": arg_str},
+      })
+    else:
+      calls.append({
+          "id": call_id,
+          "type": "function",
+          "function": {"name": "invalid_tool_call", "arguments": raw_block},
+      })
+  cleaned = PROMPT_TOOL_CALL_RE.sub("", text or "").strip()
+  return cleaned, calls
+
+
+def with_prompt_tools(
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    *,
+    wrap_up: bool = False,
+) -> list[dict[str, Any]]:
+  """Returns a shallow message list copy with prompt-mode tool instructions in system."""
+  if not messages:
+    return messages
+  out = [dict(m) for m in messages]
+  note = (
+      "\n\nTime is up for this step: do NOT emit `<tool_call>` blocks."
+      if wrap_up
+      else build_prompt_tools_note(tools)
+  )
+  if out[0].get("role") == "system" and isinstance(out[0].get("content"), str):
+    out[0]["content"] = out[0]["content"] + note
+  else:
+    out.insert(0, {"role": "system", "content": note.strip()})
+  return out
+
+
 async def shorten(
     session: taskbridge.Session, messages: list[dict[str, Any]]
 ) -> bool:
@@ -1060,7 +1229,14 @@ async def shorten(
   long_idx = [
       n
       for n, m in enumerate(messages)
-      if m.get("role") == "tool" and len(str(m.get("content", ""))) > 2 * CUT_KEEP
+      if (
+          m.get("role") == "tool"
+          or (
+              m.get("role") == "user"
+              and str(m.get("content", "")).startswith("<tool_response ")
+          )
+      )
+      and len(str(m.get("content", ""))) > 2 * CUT_KEEP
   ]
   if not long_idx:
     return False
@@ -1092,6 +1268,7 @@ async def recover(
       await session.log(
           f"adapted 400 params: param={compat.token_limit_param}"
           f" max_out={compat.max_output_tokens} effort={compat.effort}"
+          f" tools_mode={compat.tools_mode}"
       )
       return True
     return False
@@ -1142,10 +1319,11 @@ async def _default_chat(
   kwargs: dict[str, Any] = {
       "model": model,
       "messages": marked(messages, model),
-      "tools": tools,
-      "tool_choice": tool_choice,
       token_limit_param: max_completion_tokens,
   }
+  if tools:
+    kwargs["tools"] = tools
+    kwargs["tool_choice"] = tool_choice
   if effort is not None:
     kwargs["reasoning_effort"] = effort
   return await get_client().chat.completions.create(**kwargs)
@@ -1191,11 +1369,17 @@ async def run_agent(
     else:
       timeout = max(1.0, left - until)
 
+    prompt_mode = compat.tools_mode == "prompt"
+    req_messages = (
+        with_prompt_tools(messages, tools, wrap_up=wrap_up)
+        if prompt_mode
+        else messages
+    )
     call_kwargs: dict[str, Any] = {
         "model": model_name,
-        "messages": messages,
-        "tools": tools,
-        "tool_choice": "none" if wrap_up else "auto",
+        "messages": req_messages,
+        "tools": [] if prompt_mode else tools,
+        "tool_choice": "none" if (wrap_up or prompt_mode) else "auto",
         "effort": compat.effort,
         "max_completion_tokens": compat.max_output_tokens,
     }
@@ -1229,10 +1413,6 @@ async def run_agent(
     cut = choice.finish_reason == "length"
     raw_text = head + (message.content or "")
     vis_text = visible(raw_text)
-    if final and vis_text and (
-        not looks_unfinished(vis_text) or not session.final_message
-    ):
-      session.final_message = vis_text
 
     # Preserve provider fields (e.g. Gemini thought_signature) verbatim.
     turn = (
@@ -1242,6 +1422,17 @@ async def run_agent(
     )
 
     tool_calls = getattr(message, "tool_calls", None) or turn.get("tool_calls")
+    prompt_calls: list[dict[str, Any]] = []
+    if prompt_mode and not tool_calls:
+      vis_text, prompt_calls = parse_prompt_tool_calls(vis_text)
+      if not wrap_up and prompt_calls:
+        tool_calls = prompt_calls
+
+    if final and vis_text and (
+        not looks_unfinished(vis_text) or not session.final_message
+    ):
+      session.final_message = vis_text
+
     if wrap_up or not tool_calls:
       turn.pop("tool_calls", None)
       if message.content:
@@ -1304,6 +1495,34 @@ async def run_agent(
       return vis_text
 
     nudges, head = 0, ""
+    if prompt_calls:
+      turn.pop("tool_calls", None)
+      messages.append(turn)
+      response_blocks: list[str] = []
+      for call in prompt_calls:
+        fn = call["function"]
+        await session.log(f"{fn['name']} {str(fn.get('arguments', ''))[:200]}")
+        content = await run_tool(
+            session,
+            fn,
+            mcp_registry,
+            read_only=read_only,
+            until=until,
+        )
+        response_blocks.append(
+            f"<tool_response name=\"{fn['name']}\">\n{content}\n</tool_response>"
+        )
+      now_left = session.time_left()
+      footer = ""
+      if now_left is not None:
+        mins = max(0, int((now_left - until) // 60))
+        footer = f"\n[{mins} minutes left for this step]"
+      messages.append({
+          "role": "user",
+          "content": "\n\n".join(response_blocks) + footer,
+      })
+      continue
+
     messages.append(turn)
     for call in turn["tool_calls"]:
       fn = call["function"]
@@ -1369,11 +1588,21 @@ async def solve(
   task = session.instruction
 
   # Stage 1: Contract Planner (read-only)
+  # Ensure short tasks (< 600s) still give Planner enough time for at least one
+  # reasoning turn while keeping PLAN_SHARE=0.10 on full 6-hour PLE tasks.
+  plan_until = (
+      0.0
+      if total is None
+      else max(
+          until(CHECK_SHARE) + eff_min_step,
+          total - max(total * PLAN_SHARE, min(55.0, total * 0.22)),
+      )
+  )
   plan = await run_agent(
       session,
       conversation(PLANNER_SYSTEM, session, task, mcp_note=ro_mcp_note),
       ro_tools,
-      until(1.0 - PLAN_SHARE),
+      plan_until,
       mcp_registry,
       read_only=True,
       final=False,
