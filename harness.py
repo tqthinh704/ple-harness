@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""PE-Gate Harness v2.3: Contract-Planned, Pre-Flight Audited, Fresh-Context Verified.
+"""PE-Gate Harness v2.4: Contract-Planned, Pre-Flight Audited, Fresh-Context Verified.
 
 Four-stage, model-agnostic engineering harness built for Physical-Engineering's
 Last Exam (PLE) over `taskbridge`:
@@ -23,16 +23,19 @@ Last Exam (PLE) over `taskbridge`:
    gates), calculation methods, and independent verification checks.
 2. Originator / Worker (full tools + Hybrid Direct/Catalog MCP + Anti-Premature-Exit Gate):
    Executes calculations via code, checkpoints a valid minimum-viable
-   deliverable package before deep optimization, and is guarded by a
-   deterministic Deliverable-Presence & Unfinished-Intent Gate so the agent
-   cannot silently abandon a task with zero deliverables.
+   deliverable package before deep optimization, guards against binary
+   `write_file` corruption, no-op `edit_file` thrashing, and repeated failing
+   tool loops (`[HARNESS LOOP BREAKER]`), and enforces a deterministic
+   Deliverable-Presence & Unfinished-Intent Gate so the agent cannot silently
+   abandon a task with zero deliverables.
 3. Deterministic Zero-Write Pre-Flight Container Audit (0 model tokens):
    Runs a zero-disk-write container audit over contracted deliverables:
    existence, non-zero bytes, ZIP/DOCX/XLSX integrity & zero-byte members,
    Excel formula-error scans (#REF!, #DIV/0!, #VALUE!, #NAME?, #N/A, #NUM!)
    both standalone and inside ZIPs, DOCX/Markdown unresolved placeholder scans,
    IFC/DXF/PDF structural framing, in-memory Python syntax compilation (no
-   `__pycache__` pollution), JSON/CSV validation.
+   `__pycache__` pollution), JSON/CSV validation, plus deterministic VETO of
+   erroneous Checker `PASS` verdicts whenever hard structural defects remain.
 4. Independent Fresh-Context PE Checker + Bounded Fix Loop (read-only):
    Starts a clean conversation with zero Worker trace to prevent shared-context
    confirmation bias, independently recomputes governing constraints and checks
@@ -811,6 +814,12 @@ async def run_tool(
       replace_all = bool(args.get("replace_all", False))
       if not old_text:
         return "error: old_text must be non-empty"
+      if old_text == new_text:
+        return (
+            "error: old_text and new_text are identical (no-op edit rejected);"
+            " inspect the actual failure and supply a genuinely different"
+            " new_text."
+        )
       raw = (await session.read_file(target)).decode("utf-8", "replace")
       count = raw.count(old_text)
       if count == 0:
@@ -1034,6 +1043,19 @@ for p in sys.argv[1:]:
     rows.append(rec)
 print(json.dumps(rows, indent=2))
 """
+
+
+PREFLIGHT_HARD_DEFECT_RE = re.compile(
+    r'"status"\s*:\s*"(?:MISSING|EMPTY|CORRUPT_|CHECK_FAIL:|IFC_FRAMING_ERROR'
+    r'|INVALID_PDF_HEADER|DOCX_MISSING_DOCUMENT_XML)'
+    r'|"(?:excel_formula_errors|unresolved_placeholders|zero_byte_members'
+    r'|nested_warnings)"',
+)
+
+
+def preflight_has_hard_defects(audit_report: str) -> bool:
+  """Returns True when deterministic Pre-Flight Audit detected a hard structural defect."""
+  return bool(PREFLIGHT_HARD_DEFECT_RE.search(audit_report or ""))
 
 
 async def preflight_audit(
@@ -1329,6 +1351,38 @@ async def _default_chat(
   return await get_client().chat.completions.create(**kwargs)
 
 
+OFFLINE_NET_CMD_RE = re.compile(
+    r"\b(?:curl|wget|apt(?:-get)?|pip3?\s+install|yum|apk|npm\s+install)\b",
+    re.I,
+)
+
+
+def _loop_breaker_hint(
+    name: str, args_json: str, content: str, repeat_streak: int
+) -> str:
+  """Returns a concise loop-breaking diagnostic when identical calls repeat."""
+  if repeat_streak < 2:
+    return ""
+  tips = [
+      f"You called `{name}` with identical arguments {repeat_streak} times in"
+      " a row. Do NOT repeat the exact same call again; change strategy."
+  ]
+  if name == "bash":
+    if OFFLINE_NET_CMD_RE.search(args_json):
+      tips.append(
+          "This container has NO internet access (egress=none): apt/curl/wget/"
+          "pip install will always fail. Use already-installed Python stdlib/"
+          "packages (zipfile, openpyxl, python-docx, etc.) instead."
+      )
+    if "SyntaxError" in content and "-c" in args_json:
+      tips.append(
+          "Multi-line Python loops/blocks fail in single-line `python3 -c`;"
+          " write a script file with `write_file` (e.g. `/tmp/run.py`) and"
+          " execute `python3 /tmp/run.py`."
+      )
+  return "\n[HARNESS LOOP BREAKER] " + " ".join(tips)
+
+
 async def run_agent(
     session: taskbridge.Session,
     messages: list[dict[str, Any]],
@@ -1355,6 +1409,8 @@ async def run_agent(
 
   nudges, gate_nudges, head = 0, 0, ""
   waits = iter(retry_waits)
+  last_call_sig: tuple[str, str] | None = None
+  repeat_streak = 0
 
   while True:
     left = session.time_left()
@@ -1509,6 +1565,10 @@ async def run_agent(
             read_only=read_only,
             until=until,
         )
+        sig = (str(fn.get("name") or ""), str(fn.get("arguments") or ""))
+        repeat_streak = repeat_streak + 1 if sig == last_call_sig else 1
+        last_call_sig = sig
+        content += _loop_breaker_hint(sig[0], sig[1], content, repeat_streak)
         response_blocks.append(
             f"<tool_response name=\"{fn['name']}\">\n{content}\n</tool_response>"
         )
@@ -1534,6 +1594,10 @@ async def run_agent(
           read_only=read_only,
           until=until,
       )
+      sig = (str(fn.get("name") or ""), str(fn.get("arguments") or ""))
+      repeat_streak = repeat_streak + 1 if sig == last_call_sig else 1
+      last_call_sig = sig
+      content += _loop_breaker_hint(sig[0], sig[1], content, repeat_streak)
       messages.append({
           "role": "tool",
           "tool_call_id": call["id"],
@@ -1642,7 +1706,11 @@ async def solve(
 
   # Stage 3 & 4: Deterministic Pre-Flight Audit + Independent Fresh-Context Checker
   for round_idx in range(1, MAX_FIX_ROUNDS + 1):
-    check_threshold = until(CHECK_SHARE / 2.0)
+    # Round 1 reserves half the checker share for Fix Round 1 + Round 2;
+    # Round 2+ runs as long as sufficient time remains before `eff_wrap_up`.
+    check_threshold = (
+        until(CHECK_SHARE / 2.0) if round_idx == 1 else eff_wrap_up
+    )
     if not time_for(check_threshold):
       break
 
@@ -1673,8 +1741,22 @@ async def solve(
     )
     await session.log(f"checker round {round_idx}: {verdict[:1000]}")
 
-    if visible(verdict).strip("*_.` \r\n\t").upper() in ("", "PASS"):
+    checker_passed = visible(verdict).strip("*_.` \r\n\t").upper() in (
+        "",
+        "PASS",
+    )
+    if checker_passed and not preflight_has_hard_defects(audit_report):
       break
+    if checker_passed:
+      await session.log(
+          f"round {round_idx}: deterministic Pre-Flight Audit VETOED Checker PASS"
+      )
+      verdict = (
+          "1. [CRITICAL / G=0 RISK] Deterministic Pre-Flight Container Audit"
+          " detected hard structural defect(s) (missing/empty/corrupt file,"
+          " Excel formula error, or unresolved placeholder). Fix every"
+          " flagged issue in the Pre-Flight Audit below before finishing."
+      )
 
     if not time_for(eff_wrap_up):
       break
