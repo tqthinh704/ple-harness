@@ -12,24 +12,27 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""PE-Gate Harness: Contract-Planned, Pre-Flight Audited, Fresh-Context Verified.
+"""PE-Gate Harness v2.1: Contract-Planned, Pre-Flight Audited, Fresh-Context Verified.
 
 Four-stage, model-agnostic engineering harness built for Physical-Engineering's
 Last Exam (PLE) over `taskbridge`:
 
-1. Contract Planner (read-only + read-only MCP):
+1. Contract Planner (read-only + least-privilege read-only MCP):
    Inspects workspace files and extracts an Engineering Contract listing exact
    deliverable paths, formats, governing hard constraints (G=1 safety/code
    gates), calculation methods, and independent verification checks.
-2. Originator / Worker (full tools + MCP + Anti-Premature-Exit Gate):
+2. Originator / Worker (full tools + Hybrid Direct/Catalog MCP + Anti-Premature-Exit Gate):
    Executes calculations via code, checkpoints a valid minimum-viable
    deliverable package before deep optimization, and is guarded by a
    deterministic Deliverable-Presence & Unfinished-Intent Gate so the agent
    cannot silently abandon a task with zero deliverables.
-3. Deterministic Pre-Flight Container Audit (0 model tokens):
-   Runs a generic container check over contracted deliverables (existence,
-   non-zero bytes, ZIP/DOCX/XLSX archive integrity, Python syntax compilation,
-   JSON/CSV structural validity) before calling the Checker LLM.
+3. Deterministic Zero-Write Pre-Flight Container Audit (0 model tokens):
+   Runs a zero-disk-write container audit over contracted deliverables:
+   existence, non-zero bytes, ZIP/DOCX/XLSX integrity & zero-byte members,
+   Excel formula-error scans (#REF!, #DIV/0!, #VALUE!, #NAME?, #N/A, #NUM!)
+   both standalone and inside ZIPs, DOCX/Markdown unresolved placeholder scans,
+   IFC/DXF/PDF structural framing, in-memory Python syntax compilation (no
+   `__pycache__` pollution), JSON/CSV validation.
 4. Independent Fresh-Context PE Checker + Bounded Fix Loop (read-only):
    Starts a clean conversation with zero Worker trace to prevent shared-context
    confirmation bias, independently recomputes governing constraints and checks
@@ -46,6 +49,7 @@ import asyncio
 import dataclasses
 import json
 import os
+import posixpath
 import re
 import shlex
 from typing import Any, Awaitable, Callable
@@ -57,21 +61,35 @@ import taskbridge
 # or MODEL_API starts with openai-compatible/.
 MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
 WRAP_UP_SEC = int(os.environ.get("PE_GATE_WRAP_UP_SEC", "240"))
-RESULT_CHARS = int(os.environ.get("PE_GATE_RESULT_CHARS", "20000"))
+RESULT_CHARS = int(os.environ.get("PE_GATE_RESULT_CHARS", "24000"))
 RETRY_WAITS = (5, 15, 30, 60, 120)
 CUT_KEEP = 1000
 MAX_NUDGES = 3
 MAX_GATE_NUDGES = int(os.environ.get("PE_GATE_MAX_GATE_NUDGES", "3"))
 MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
+MIN_OUTPUT_TOKENS = 1024
 
 PLAN_SHARE = float(os.environ.get("PE_GATE_PLAN_SHARE", "0.10"))
 CHECK_SHARE = float(os.environ.get("PE_GATE_CHECK_SHARE", "0.28"))
 MIN_STEP_SEC = int(os.environ.get("PE_GATE_MIN_STEP_SEC", "120"))
 MAX_FIX_ROUNDS = int(os.environ.get("PE_GATE_MAX_FIX_ROUNDS", "2"))
 
+# Hybrid MCP exposure thresholds (mirrors PLE protocol's ~500 KB catalog note
+# and OpenAI's 128-function limit).
+DIRECT_MCP_CHARS = int(os.environ.get("PE_GATE_DIRECT_MCP_CHARS", "40000"))
+MAX_DIRECT_TOOLS = int(os.environ.get("PE_GATE_MAX_DIRECT_TOOLS", "128"))
+
 CONTEXT_FULL = re.compile(
-    r"context.?(length|window)|prompt is too long|maximum prompt length"
-    r"|exceed[^.]{0,40}(token|context)",
+    r"context.?(length|window|size|limit)|maximum context|too many tokens"
+    r"|prompt is too long|maximum prompt length"
+    r"|(?:input|prompt|request|messages?)\b[^.]{0,40}(?:too long|exceed)"
+    r"|exceed[^.]{0,40}(?:token|context)",
+    re.I,
+)
+
+UNSUPPORTED_PARAM = re.compile(
+    r"unsupported|unrecogni[sz]ed|unknown|not supported|does not support"
+    r"|not (?:allowed|permitted)|extra (?:inputs|fields)|unexpected",
     re.I,
 )
 
@@ -105,6 +123,26 @@ READ_ONLY_MCP_HINTS = (
     "export",
 )
 
+WRITE_MCP_WORDS = (
+    "create",
+    "write",
+    "update",
+    "delete",
+    "remove",
+    "post",
+    "put",
+    "patch",
+    "send",
+    "set",
+    "add",
+    "close",
+    "edit",
+    "submit",
+    "approve",
+    "assign",
+    "upload",
+)
+
 WRAP_UP_MSG = {
     "role": "user",
     "content": (
@@ -114,7 +152,7 @@ WRAP_UP_MSG = {
     ),
 }
 
-PLANNER_SYSTEM = """You are a senior licensed Professional Engineer (PE) scoping a task in an isolated Linux container with no internet access (bash starts in {workdir}).
+PLANNER_SYSTEM = """You are a senior licensed Professional Engineer (PE) scoping a task in an isolated Linux container with no internet access (bash starts in {workdir}).{mcp_note}
 Inspect the task files and any read-only MCP services, but DO NOT create, modify, or delete any file or remote record.
 
 Reply with a concise, actionable Engineering Contract using these exact headings:
@@ -133,17 +171,18 @@ Summarize primary input files, governing standards/tables, unit conventions, and
 ## INDEPENDENT_VERIFICATION_CHECKS
 List the exact calculations, boundary checks, and file-integrity inspections an independent checker must recompute from primary documents."""
 
-WORKER_SYSTEM = """You are an expert licensed Professional Engineer executing a task in an isolated Linux container with no internet access (bash starts in {workdir}).
+WORKER_SYSTEM = """You are an expert licensed Professional Engineer executing a task in an isolated Linux container with no internet access (bash starts in {workdir}).{mcp_note}
 An Engineering Contract follows the task prompt; use it, and correct it wherever primary task documents disagree.
 
 Operating discipline:
 1. Compute with Python/code, never by hand. Explicitly verify unit conversions (SI vs Imperial) and sign conventions.
 2. Milestone-first packaging: as soon as you have a feasible, hard-constraint-compliant solution, write and validate the complete deliverable files at their exact target paths BEFORE spending remaining budget on secondary cost/sensitivity optimization. Never leave target output paths empty or missing.
 3. If an API/service returns an error (e.g., auth/permission), inspect local configs, environment variables, MCP tools, or alternative local files rather than stopping early.
-4. Before replying without tool calls, confirm every required deliverable exists on disk, is non-empty, opens cleanly, and satisfies every hard constraint.
-5. Finish by replying without tool calls: summarize each deliverable path, format, compliance with hard constraints, and key computed results."""
+4. Produce office/CAD/binary deliverables (docx, xlsx, pdf, dxf, ifc, zip) with Python libraries in the container and verify zero formula errors (#REF!, #DIV/0!, #VALUE!, #NAME?, #N/A) and zero unresolved placeholders.
+5. Before replying without tool calls, confirm every required deliverable exists on disk, is non-empty, opens cleanly, and satisfies every hard constraint.
+6. Finish by replying without tool calls: summarize each deliverable path, format, compliance with hard constraints, and key computed results."""
 
-VERIFIER_SYSTEM = """You are an independent PE Checker performing a cold QA/QC review in a Linux container (bash starts in {workdir}).
+VERIFIER_SYSTEM = """You are an independent PE Checker performing a cold QA/QC review in a Linux container (bash starts in {workdir}).{mcp_note}
 You have NOT seen the originator's working steps or scripts. You are given ONLY: the original task, the Engineering Contract, a deterministic Pre-Flight Container Audit, and the originator's summary.
 
 Rules:
@@ -152,10 +191,26 @@ Rules:
 - Independently verify:
   1. Exact deliverable paths, non-empty sizes, archive/workbook/script integrity, and required filenames/columns/sheets.
   2. Every HARD CONSTRAINT (G=1 safety, feasibility, code clauses, clearances, limits, unit consistency, formula roll-ups, required dispositions). Recompute governing numbers with fresh Python commands from primary inputs rather than trusting the summary.
-  3. Any discrepancies flagged in the Pre-Flight Audit.
+  3. Any discrepancies or warnings flagged in the Pre-Flight Audit (corrupt archives, Excel formula errors, placeholders, syntax errors, missing files).
 - If every deliverable and hard constraint holds without material gaps, reply with the single word:
 PASS
 - Otherwise, reply with a concise numbered defect list tagging each item `[CRITICAL / G=0 RISK]` or `[MAJOR]`, citing the exact file, rule/equation, observed value, and required fix."""
+
+
+def visible(text: str | None) -> str:
+  """Strips inline `<think>...</think>` blocks emitted by local reasoning models."""
+  return re.sub(r"<think>.*?(?:</think>|$)", "", text or "", flags=re.S).strip()
+
+
+def resolve_path(path: str, workdir: str) -> str:
+  """Resolves a container path relative to `workdir` using POSIX semantics."""
+  p = (path or "").strip()
+  if not p:
+    return p
+  if p.startswith("/"):
+    return posixpath.normpath(p)
+  base = workdir if workdir and workdir.startswith("/") else "/"
+  return posixpath.normpath(posixpath.join(base, p))
 
 
 def get_model() -> str:
@@ -243,10 +298,14 @@ CORE_TOOLS = [
     ),
     tool_def(
         "write_file",
-        "Create or overwrite a file in the task container (creates parents).",
+        (
+            "Create or overwrite a file in the task container (creates parents)."
+            " Set append=true to write large files in parts."
+        ),
         {
             "path": {"type": "string"},
             "content": {"type": "string"},
+            "append": {"type": "boolean"},
         },
         required=["path", "content"],
     ),
@@ -267,17 +326,110 @@ CORE_TOOLS = [
 ]
 CORE_READ_ONLY = CORE_TOOLS[:2]
 
+MCP_CATALOG_TOOLS = [
+    tool_def(
+        "mcp_find",
+        (
+            "Search the task's MCP tool catalog by name or keywords and return"
+            " matching tool descriptions and JSON parameter schemas."
+        ),
+        {"query": {"type": "string"}},
+        required=["query"],
+    ),
+    tool_def(
+        "mcp_call",
+        "Call one of the task's MCP tools by its catalog name.",
+        {
+            "tool": {"type": "string"},
+            "arguments": {"type": "object"},
+        },
+        required=["tool", "arguments"],
+    ),
+]
+
 
 @dataclasses.dataclass
 class MCPBinding:
-  """Mapping from an exposed OpenAI tool name to an MCP server tool."""
+  """Mapping from an exposed OpenAI/catalog tool name to an MCP server tool."""
 
   exposed_name: str
   server_name: str
   tool_name: str
   client: taskbridge.MCPClient
+  description: str
+  input_schema: dict[str, Any]
   schema: dict[str, Any]
   read_only: bool
+
+
+@dataclasses.dataclass
+class MCPRegistry:
+  """Hybrid direct/catalog MCP registry with role-aware least-privilege filtering."""
+
+  bindings: dict[str, MCPBinding]
+  direct_mode: bool
+
+  def tools_for(self, *, read_only: bool) -> tuple[list[dict[str, Any]], str]:
+    """Returns `(openai_tool_defs, system_prompt_note)` for the requested role."""
+    base = list(CORE_READ_ONLY if read_only else CORE_TOOLS)
+    subset = {
+        k: v
+        for k, v in self.bindings.items()
+        if (v.read_only if read_only else True)
+    }
+    if not subset:
+      return base, ""
+    if self.direct_mode:
+      return (
+          base + [b.schema for b in subset.values()],
+          "\nThe task also exposes MCP tools prefixed `mcp__<server>__<tool>`.",
+      )
+    by_server: dict[str, list[str]] = {}
+    for name, binding in subset.items():
+      by_server.setdefault(binding.server_name, []).append(name)
+    catalog_lines = "\n".join(
+        f"- {srv}: {', '.join(names)}" for srv, names in by_server.items()
+    )
+    role_scope = "read-only " if read_only else ""
+    note = (
+        f"\nThe task also offers {role_scope}MCP tools via `mcp_find` and"
+        f" `mcp_call`. Available tools by server:\n{catalog_lines}"
+    )
+    return base + list(MCP_CATALOG_TOOLS), note
+
+  def find(self, query: str, *, read_only: bool) -> str:
+    """Finds MCP tools matching `query` within the caller's allowed scope."""
+    allowed = {
+        k: v
+        for k, v in self.bindings.items()
+        if (v.read_only if read_only else True)
+    }
+    words = [w for w in re.split(r"[^a-z0-9]+", (query or "").lower()) if w]
+
+    def _score(item: tuple[str, MCPBinding]) -> int:
+      name, b = item
+      text = f"{name} {b.tool_name} {b.description}".lower()
+      return (
+          (query == name or query == b.tool_name) * 100
+          + sum(w in name.lower() for w in words) * 3
+          + sum(w in text for w in words)
+      )
+
+    best = [
+        item
+        for item in sorted(allowed.items(), key=_score, reverse=True)[:8]
+        if _score(item) > 0
+    ]
+    if not best:
+      return f"no allowed MCP tool matches {query!r}"
+    entries = [
+        f"{name}: {b.description[:400]}\nparameters:"
+        f" {json.dumps(b.input_schema, ensure_ascii=False)}"
+        for name, b in best
+    ]
+    while len(entries) > 1 and len("\n\n".join(entries)) > RESULT_CHARS:
+      entries.pop()
+    return "\n\n".join(entries)
 
 
 def _slug(text: str, limit: int = 24) -> str:
@@ -286,36 +438,45 @@ def _slug(text: str, limit: int = 24) -> str:
 
 
 def _is_readonly_mcp(tool_name: str, description: str) -> bool:
+  tlow = tool_name.lower()
   low = f"{tool_name} {description}".lower()
-  if any(
-      w in tool_name.lower()
-      for w in ("create", "write", "update", "delete", "remove", "post", "put", "patch", "send", "set", "add", "close")
-  ):
+  tokens = set(re.split(r"[^a-z0-9]+", tlow))
+  if any(w in tokens or tlow.startswith(w) for w in WRITE_MCP_WORDS):
     return False
   return any(
-      tool_name.lower().startswith(p) or f"_{p}" in tool_name.lower()
+      tlow.startswith(p) or f"_{p}" in tlow or p in tokens
       for p in READ_ONLY_MCP_HINTS
   ) or "read-only" in low
 
 
 def _normalize_mcp_schema(raw: dict[str, Any]) -> dict[str, Any]:
-  if not isinstance(raw, dict) or raw.get("type") != "object":
+  if not isinstance(raw, dict):
     return {"type": "object", "properties": {}, "required": []}
-  props = raw.get("properties")
-  req = raw.get("required")
-  return {
+  cleaned = {k: v for k, v in raw.items() if k != "$schema"}
+  if cleaned.get("type") != "object":
+    return {"type": "object", "properties": {}, "required": []}
+  props = cleaned.get("properties")
+  req = cleaned.get("required")
+  out: dict[str, Any] = {
+      **cleaned,
       "type": "object",
       "properties": props if isinstance(props, dict) else {},
-      "required": [r for r in req if isinstance(r, str)] if isinstance(req, list) else [],
   }
+  if isinstance(req, list):
+    out["required"] = [r for r in req if isinstance(r, str)]
+  else:
+    out["required"] = []
+  return out
 
 
 async def discover_mcp_tools(
     session: taskbridge.Session,
-) -> dict[str, MCPBinding]:
-  """Connects to each task MCP server and returns discovered tool bindings."""
+) -> MCPRegistry:
+  """Connects to each task MCP server and builds a hybrid direct/catalog registry."""
   bindings: dict[str, MCPBinding] = {}
-  used_names: set[str] = {t["function"]["name"] for t in CORE_TOOLS}
+  used_names: set[str] = {
+      t["function"]["name"] for t in CORE_TOOLS + MCP_CATALOG_TOOLS
+  }
   for srv in session.mcp_servers:
     sname = str(srv.get("name") or "mcp")
     url = str(srv.get("url") or "")
@@ -326,10 +487,14 @@ async def discover_mcp_tools(
       await client.initialize()
       tools = await client.list_tools()
     except (taskbridge.TaskError, Exception) as exc:  # pylint: disable=broad-exception-caught
-      await session.log(f"mcp[{sname}] discovery skipped: {type(exc).__name__}: {exc}")
+      await session.log(
+          f"mcp[{sname}] discovery skipped: {type(exc).__name__}: {exc}"
+      )
       continue
     for t in tools:
-      tname = t["name"]
+      tname = str(t.get("name") or "")
+      if not tname:
+        continue
       base = f"mcp__{_slug(sname, 18)}__{_slug(tname, 36)}"[:64]
       exposed = base
       idx = 2
@@ -339,29 +504,41 @@ async def discover_mcp_tools(
         idx += 1
       used_names.add(exposed)
       desc = (t.get("description") or f"MCP tool {tname} on {sname}").strip()
-      schema = _normalize_mcp_schema(t.get("inputSchema") or {})
+      input_schema = _normalize_mcp_schema(t.get("inputSchema") or {})
+      openai_schema = {
+          "type": "function",
+          "function": {
+              "name": exposed,
+              "description": f"[MCP:{sname}] {desc}"[:500],
+              "parameters": input_schema,
+          },
+      }
       bindings[exposed] = MCPBinding(
           exposed_name=exposed,
           server_name=sname,
           tool_name=tname,
           client=client,
-          schema=schema,
+          description=desc,
+          input_schema=input_schema,
+          schema=openai_schema,
           read_only=_is_readonly_mcp(tname, desc),
       )
-      bindings[exposed].schema = {
-          "type": "function",
-          "function": {
-              "name": exposed,
-              "description": f"[MCP:{sname}] {desc}"[:500],
-              "parameters": schema,
-          },
-      }
+
+  schemas_json_len = (
+      len(json.dumps([b.schema for b in bindings.values()])) if bindings else 0
+  )
+  direct_mode = (
+      len(CORE_TOOLS) + len(bindings) <= MAX_DIRECT_TOOLS
+      and schemas_json_len <= DIRECT_MCP_CHARS
+  )
   if bindings:
+    mode_str = "direct" if direct_mode else "catalog"
     await session.log(
         f"mcp: discovered {len(bindings)} tools"
-        f" ({sum(1 for b in bindings.values() if b.read_only)} read-only)"
+        f" ({sum(1 for b in bindings.values() if b.read_only)} read-only,"
+        f" mode={mode_str}, schema_bytes={schemas_json_len})"
     )
-  return bindings
+  return MCPRegistry(bindings=bindings, direct_mode=direct_mode)
 
 
 def clip(text: str, limit: int = RESULT_CHARS) -> str:
@@ -395,39 +572,60 @@ def marked(messages: list[dict[str, Any]], model: str) -> list[dict[str, Any]]:
   return out
 
 
-def extract_deliverable_paths(plan_text: str, instruction_text: str) -> list[str]:
-  """Extracts unique absolute file paths from the Planner's DELIVERABLES contract.
+def extract_deliverable_paths(
+    plan_text: str,
+    instruction_text: str,
+    workdir: str = "/",
+) -> list[str]:
+  """Extracts unique normalized container paths from the Planner's DELIVERABLES contract.
 
-  Falls back to explicit output/submission paths in the task instruction if the
-  Planner omitted a bulleted path list. Strictly generic (zero task names).
+  Handles both absolute (`/app/out.zip`) and workdir-relative (`hello.txt`,
+  `output/submission.zip`) deliverable paths, resolving relative paths against
+  `workdir`. Strictly generic (zero task names).
   """
   found: list[str] = []
   seen: set[str] = set()
 
   def _add(raw_path: str) -> None:
     p = raw_path.strip("`\"'()[]<>,;:")
-    if not p.startswith("/") or len(p) < 4 or " " in p:
+    if not p or len(p) < 3 or " " in p:
       return
     if p.endswith("/") or "*" in p or "{" in p or "}" in p:
       return
-    # Require a plausible filename with an extension (or explicit output file)
-    leaf = p.rsplit("/", 1)[-1]
-    if "." not in leaf:
+    if p.startswith(("http://", "https://")):
       return
-    if p not in seen:
-      seen.add(p)
-      found.append(p)
+    leaf = p.rsplit("/", 1)[-1]
+    if "." not in leaf or leaf.startswith(".") or leaf.endswith("."):
+      return
+    ext = leaf.rsplit(".", 1)[-1]
+    if not ext.isalnum() or len(ext) > 8:
+      return
+    norm = resolve_path(p, workdir)
+    if norm not in seen:
+      seen.add(norm)
+      found.append(norm)
 
   # 1) Parse the ## DELIVERABLES section of the planner's contract
   m = re.search(
       r"##\s*DELIVERABLES\b(.*?)(?=\n##\s+[A-Z_]|\Z)",
-      plan_text or "",
+      visible(plan_text),
       re.S | re.I,
   )
   if m:
     block = m.group(1)
     for line in block.splitlines():
-      for match in re.findall(r"(/[A-Za-z0-9._/\-]+)", line):
+      stripped = line.strip()
+      if not stripped:
+        continue
+      # First check leading bullet item before `|` (handles relative paths like `- hello.txt | ...`)
+      lead = re.match(
+          r"^(?:[-*]|\d+\.)\s+`?([A-Za-z0-9._/\-]+\.[A-Za-z0-9]{1,8})`?",
+          stripped,
+      )
+      if lead:
+        _add(lead.group(1))
+      # Also extract any standalone absolute paths on the line (not substrings of relative paths)
+      for match in re.findall(r"(?<![A-Za-z0-9._\-])(/[A-Za-z0-9._/\-]+)", line):
         _add(match)
 
   # 2) Fallback: explicit output/submission file paths in the raw instruction
@@ -438,13 +636,20 @@ def extract_deliverable_paths(plan_text: str, instruction_text: str) -> list[str
         re.I,
     ):
       _add(match)
+  if not found and instruction_text:
+    for match in re.findall(
+        r"(?:file named|named|into|to)\s+`([A-Za-z0-9._/\-]+\.[A-Za-z0-9]{1,8})`",
+        instruction_text,
+        re.I,
+    ):
+      _add(match)
 
   return found[:12]
 
 
 def looks_unfinished(text: str) -> bool:
-  """Detects short, mid-investigation replies that stopped without finishing."""
-  cleaned = (text or "").strip()
+  """Detects empty or short mid-investigation replies that stopped prematurely."""
+  cleaned = visible(text)
   if not cleaned:
     return True
   if len(cleaned) <= 600 and UNFINISHED_INTENT_RE.search(cleaned):
@@ -454,16 +659,24 @@ def looks_unfinished(text: str) -> bool:
 
 def _format_mcp_result(res: dict[str, Any]) -> str:
   content = res.get("content")
+  parts: list[str] = []
   if isinstance(content, list):
-    parts = []
     for item in content:
-      if isinstance(item, dict) and isinstance(item.get("text"), str):
-        parts.append(item["text"])
+      if not isinstance(item, dict):
+        parts.append(str(item))
+        continue
+      kind = item.get("type")
+      if kind == "text" or isinstance(item.get("text"), str):
+        parts.append(str(item.get("text", "")))
+      elif kind == "resource":
+        parts.append(json.dumps(item.get("resource"), ensure_ascii=False)[:RESULT_CHARS])
+      elif kind == "resource_link":
+        parts.append(json.dumps(item, ensure_ascii=False)[:RESULT_CHARS])
       else:
         parts.append(json.dumps(item, ensure_ascii=False))
-    text = "\n".join(parts)
-  else:
-    text = json.dumps(res, ensure_ascii=False)
+  if not parts and res.get("structuredContent") is not None:
+    parts.append(json.dumps(res["structuredContent"], ensure_ascii=False))
+  text = "\n".join(parts) or "(no content)"
   if res.get("isError"):
     return f"mcp error: {text}"
   return text
@@ -472,10 +685,14 @@ def _format_mcp_result(res: dict[str, Any]) -> str:
 async def run_tool(
     session: taskbridge.Session,
     fn: dict[str, Any],
-    mcp_bindings: dict[str, MCPBinding],
+    mcp_registry: MCPRegistry,
+    *,
+    read_only: bool = False,
+    until: float = 0.0,
 ) -> str:
   """Executes one tool call against the container or an MCP server."""
-  name = fn["name"]
+  name = str(fn.get("name") or "").split("<|")[0].strip()
+  fn["name"] = name
   try:
     args = json.loads(fn["arguments"] or "{}")
     if not isinstance(args, dict):
@@ -490,7 +707,17 @@ async def run_tool(
 
   try:
     if name == "bash":
-      timeout = args.get("timeout_sec", 120)
+      cap = int(session.limits.get("exec_timeout_sec") or 600)
+      left = session.time_left()
+      if left is not None:
+        cap = min(cap, max(1, int(left - until)))
+      req_timeout = args.get("timeout_sec", 120)
+      timeout = (
+          min(cap, max(1, int(req_timeout)))
+          if isinstance(req_timeout, (int, float))
+          and not isinstance(req_timeout, bool)
+          else min(cap, 120)
+      )
       result = await session.exec(args["command"], timeout_sec=timeout)
       status = f"exit code {result['exit_code']}"
       if result.get("timed_out"):
@@ -498,7 +725,14 @@ async def run_tool(
       return clip(f"{status}\n{result['output']}")
 
     if name == "read_file":
-      raw = (await session.read_file(args["path"])).decode("utf-8", "replace")
+      target = resolve_path(args["path"], session.workdir)
+      raw_bytes = await session.read_file(target)
+      if b"\x00" in raw_bytes[:8192]:
+        return (
+            f"{target} is a binary file ({len(raw_bytes)} bytes); inspect it"
+            " with bash (python3, unzip -l, openpyxl, python-docx, ...)."
+        )
+      raw = raw_bytes.decode("utf-8", "replace")
       start = args.get("start_line")
       end = args.get("end_line")
       if isinstance(start, int) or isinstance(end, int):
@@ -507,26 +741,33 @@ async def run_tool(
         hi = min(len(lines), end) if isinstance(end, int) else len(lines)
         sliced = "".join(lines[lo:hi])
         return clip(f"[lines {lo + 1}-{hi} of {len(lines)}]\n{sliced}")
-      return clip(raw)
+      return clip(raw or "(empty file)")
 
     if name == "write_file":
-      size = await session.write_file(args["path"], args["content"])
-      return f"wrote {size} bytes to {args['path']}"
+      if read_only:
+        return "error: write_file is not allowed in read-only role"
+      target = resolve_path(args["path"], session.workdir)
+      append = bool(args.get("append", False))
+      size = await session.write_file(target, args["content"], append=append)
+      verb = "appended to" if append else "wrote"
+      return f"{verb} {target} ({size} bytes total)"
 
     if name == "edit_file":
-      path = args["path"]
+      if read_only:
+        return "error: edit_file is not allowed in read-only role"
+      target = resolve_path(args["path"], session.workdir)
       old_text = args["old_text"]
       new_text = args["new_text"]
       replace_all = bool(args.get("replace_all", False))
       if not old_text:
         return "error: old_text must be non-empty"
-      raw = (await session.read_file(path)).decode("utf-8", "replace")
+      raw = (await session.read_file(target)).decode("utf-8", "replace")
       count = raw.count(old_text)
       if count == 0:
-        return f"error: old_text not found in {path}"
+        return f"error: old_text not found in {target}"
       if count > 1 and not replace_all:
         return (
-            f"error: old_text appears {count} times in {path}; provide more"
+            f"error: old_text appears {count} times in {target}; provide more"
             " context or set replace_all=true"
         )
       updated = (
@@ -534,11 +775,40 @@ async def run_tool(
           if replace_all
           else raw.replace(old_text, new_text, 1)
       )
-      size = await session.write_file(path, updated)
-      return f"edited {path} ({count if replace_all else 1} replacement(s), {size} bytes)"
+      size = await session.write_file(target, updated)
+      return (
+          f"edited {target} ({count if replace_all else 1} replacement(s),"
+          f" {size} bytes)"
+      )
 
-    if name in mcp_bindings:
-      binding = mcp_bindings[name]
+    if name == "mcp_find":
+      return mcp_registry.find(str(args.get("query", "")), read_only=read_only)
+
+    if name == "mcp_call":
+      target_tool = str(args.get("tool", ""))
+      tool_args = args.get("arguments") or {}
+      if isinstance(tool_args, str):
+        tool_args = json.loads(tool_args)
+      if not isinstance(tool_args, dict):
+        return "error: mcp_call arguments must be a JSON object"
+      if target_tool not in mcp_registry.bindings:
+        return f"error: no MCP tool named {target_tool!r}; use mcp_find"
+      binding = mcp_registry.bindings[target_tool]
+      if read_only and not binding.read_only:
+        return (
+            f"error: MCP tool {target_tool!r} is write-capable and blocked in"
+            " read-only Planner/Checker role"
+        )
+      res = await binding.client.call_tool(binding.tool_name, tool_args)
+      return clip(_format_mcp_result(res))
+
+    if name in mcp_registry.bindings:
+      binding = mcp_registry.bindings[name]
+      if read_only and not binding.read_only:
+        return (
+            f"error: MCP tool {name!r} is write-capable and blocked in"
+            " read-only Planner/Checker role"
+        )
       res = await binding.client.call_tool(binding.tool_name, args)
       return clip(_format_mcp_result(res))
 
@@ -557,76 +827,230 @@ async def check_deliverables_exist(
   cmd = (
       "for p in "
       + quoted
-      + "; do if [ ! -s \"$p\" ]; then printf '%s\\n' \"$p\"; fi; done"
+      + '; do if [ ! -s "$p" ]; then printf \'%s\\n\' "$p"; fi; done'
   )
   try:
     res = await session.exec(cmd, timeout_sec=30)
   except taskbridge.TaskError:
     return []
-  missing = [
+  return [
       line.strip()
       for line in (res.get("output") or "").splitlines()
       if line.strip()
   ]
-  return missing
+
+
+# Pure in-memory, zero-disk-write Pre-Flight Audit script executed inside the
+# task container. Never writes `__pycache__` or temp files next to deliverables.
+PREFLIGHT_SCRIPT = r"""
+import csv, io, json, os, re, sys, zipfile
+
+EXCEL_ERR_RE = re.compile(r"(?:^|[>\"'])(#REF!|#DIV/0!|#VALUE!|#NAME\?|#N/A|#NUM!)(?:$|[<\"'])")
+PLACEHOLDER_RE = re.compile(r"\[(?:TBD|TODO|INSERT[^\]]*)\]|<<[^>]{2,40}>>", re.I)
+
+def scan_xlsx_bytes(data):
+    errs = []
+    sheets = []
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        bad = zf.testzip()
+        if bad is not None:
+            return {"status": f"CORRUPT_XLSX:{bad}"}
+        for name in zf.namelist():
+            if name.startswith("xl/worksheets/") and name.endswith(".xml"):
+                sheets.append(os.path.basename(name))
+                txt = zf.read(name).decode("utf-8", "replace")
+                found = sorted(set(EXCEL_ERR_RE.findall(txt)))
+                if found:
+                    errs.append(f"{os.path.basename(name)}:{','.join(found)}")
+    out = {"xlsx_sheets": len(sheets)}
+    if errs:
+        out["excel_formula_errors"] = errs[:10]
+    return out
+
+def scan_docx_bytes(data):
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        bad = zf.testzip()
+        if bad is not None:
+            return {"status": f"CORRUPT_DOCX:{bad}"}
+        if "word/document.xml" not in zf.namelist():
+            return {"status": "DOCX_MISSING_DOCUMENT_XML"}
+        xml = zf.read("word/document.xml").decode("utf-8", "replace")
+    plain = re.sub(r"<[^>]+>", " ", xml)
+    words = len(plain.split())
+    ph = sorted(set(PLACEHOLDER_RE.findall(plain)))[:8]
+    out = {"docx_words": words}
+    if words < 10:
+        out["warning"] = "NEAR_EMPTY_DOCX"
+    if ph:
+        out["unresolved_placeholders"] = ph
+    return out
+
+rows = []
+for p in sys.argv[1:]:
+    if not os.path.exists(p):
+        rows.append({"path": p, "status": "MISSING"})
+        continue
+    sz = os.path.getsize(p)
+    rec = {"path": p, "bytes": sz, "status": "OK" if sz > 0 else "EMPTY"}
+    ext = os.path.splitext(p)[1].lower()
+    try:
+        if sz == 0:
+            pass
+        elif ext == ".zip":
+            with zipfile.ZipFile(p) as zf:
+                bad = zf.testzip()
+                infos = zf.infolist()
+                zeros = [i.filename for i in infos if not i.is_dir() and i.file_size == 0]
+                rec["zip_members"] = len(infos)
+                rec["members"] = [i.filename for i in infos[:30]]
+                if bad is not None:
+                    rec["status"] = f"CORRUPT_ZIP:{bad}"
+                if zeros:
+                    rec["zero_byte_members"] = zeros[:10]
+                nested_warnings = []
+                for info in infos[:40]:
+                    if info.is_dir() or info.file_size == 0 or info.file_size > 20_000_000:
+                        continue
+                    mext = os.path.splitext(info.filename)[1].lower()
+                    if mext == ".xlsx":
+                        r = scan_xlsx_bytes(zf.read(info.filename))
+                        if "excel_formula_errors" in r or r.get("status"):
+                            nested_warnings.append({info.filename: r})
+                    elif mext == ".docx":
+                        r = scan_docx_bytes(zf.read(info.filename))
+                        if "unresolved_placeholders" in r or r.get("warning") or r.get("status"):
+                            nested_warnings.append({info.filename: r})
+                    elif mext in (".md", ".txt"):
+                        txt = zf.read(info.filename).decode("utf-8", "replace")
+                        ph = sorted(set(PLACEHOLDER_RE.findall(txt)))[:5]
+                        if ph:
+                            nested_warnings.append({info.filename: {"unresolved_placeholders": ph}})
+                if nested_warnings:
+                    rec["nested_warnings"] = nested_warnings[:10]
+        elif ext == ".xlsx":
+            with open(p, "rb") as f:
+                rec.update(scan_xlsx_bytes(f.read()))
+        elif ext == ".docx":
+            with open(p, "rb") as f:
+                rec.update(scan_docx_bytes(f.read()))
+        elif ext == ".py":
+            with open(p, encoding="utf-8") as f:
+                src = f.read()
+            compile(src, p, "exec")
+            rec["py_syntax"] = "OK"
+            rec["py_lines"] = len(src.splitlines())
+        elif ext == ".json":
+            with open(p, encoding="utf-8") as f:
+                json.load(f)
+            rec["json"] = "OK"
+        elif ext == ".csv":
+            with open(p, encoding="utf-8", newline="") as f:
+                r = list(csv.reader(f))
+            rec["csv_rows"] = len(r)
+            rec["csv_cols"] = len(r[0]) if r else 0
+            if r:
+                ragged = sum(1 for row in r[1:] if row and len(row) != len(r[0]))
+                if ragged:
+                    rec["csv_ragged_rows"] = ragged
+        elif ext == ".ifc":
+            with open(p, encoding="utf-8", errors="replace") as f:
+                txt = f.read()
+            rec["ifc_header_ok"] = "ISO-10303-21;" in txt[:512]
+            rec["ifc_footer_ok"] = "END-ISO-10303-21;" in txt[-512:]
+            rec["ifc_entities"] = len(re.findall(r"^#\d+\s*=", txt, re.M))
+            if not (rec["ifc_header_ok"] and rec["ifc_footer_ok"]):
+                rec["status"] = "IFC_FRAMING_ERROR"
+        elif ext == ".pdf":
+            with open(p, "rb") as f:
+                raw = f.read()
+            rec["pdf_header_ok"] = raw.startswith(b"%PDF-")
+            rec["pdf_eof_ok"] = b"%%EOF" in raw[-1024:]
+            if not rec["pdf_header_ok"]:
+                rec["status"] = "INVALID_PDF_HEADER"
+        elif ext == ".dxf":
+            with open(p, encoding="utf-8", errors="replace") as f:
+                txt = f.read()
+            rec["dxf_eof_ok"] = "EOF" in txt[-128:]
+            rec["dxf_sections"] = txt.count("\nSECTION\n") + (1 if txt.startswith("0\nSECTION\n") else 0)
+        elif ext in (".md", ".txt"):
+            with open(p, encoding="utf-8", errors="replace") as f:
+                txt = f.read()
+            rec["words"] = len(txt.split())
+            ph = sorted(set(PLACEHOLDER_RE.findall(txt)))[:8]
+            if ph:
+                rec["unresolved_placeholders"] = ph
+    except Exception as e:
+        rec["status"] = f"CHECK_FAIL:{type(e).__name__}:{str(e)[:120]}"
+    rows.append(rec)
+print(json.dumps(rows, indent=2))
+"""
 
 
 async def preflight_audit(
     session: taskbridge.Session, paths: list[str]
 ) -> str:
-  """Runs a 0-token deterministic integrity audit on contracted deliverables."""
+  """Runs a 0-token, zero-disk-write deterministic audit on contracted deliverables."""
   if not paths:
     return "Pre-Flight Audit: no explicit file paths extracted from contract."
-  py_script = (
-      "import json, os, py_compile, sys, zipfile, csv\n"
-      "rows = []\n"
-      "for p in sys.argv[1:]:\n"
-      "  if not os.path.exists(p):\n"
-      "    rows.append({'path': p, 'status': 'MISSING'})\n"
-      "    continue\n"
-      "  sz = os.path.getsize(p)\n"
-      "  rec = {'path': p, 'bytes': sz, 'status': 'OK' if sz > 0 else 'EMPTY'}\n"
-      "  ext = os.path.splitext(p)[1].lower()\n"
-      "  try:\n"
-      "    if ext in ('.zip', '.docx', '.xlsx') and sz > 0:\n"
-      "      with zipfile.ZipFile(p) as zf:\n"
-      "        bad = zf.testzip()\n"
-      "        infos = zf.infolist()\n"
-      "        zeros = [i.filename for i in infos if not i.is_dir() and i.file_size == 0]\n"
-      "        rec['zip_members'] = len(infos)\n"
-      "        if ext == '.zip':\n"
-      "          rec['members'] = [i.filename for i in infos[:30]]\n"
-      "        if bad is not None:\n"
-      "          rec['status'] = f'CORRUPT_ZIP:{bad}'\n"
-      "        elif zeros:\n"
-      "          rec['zero_byte_members'] = zeros[:10]\n"
-      "    elif ext == '.py' and sz > 0:\n"
-      "      py_compile.compile(p, doraise=True)\n"
-      "      rec['py_syntax'] = 'OK'\n"
-      "    elif ext == '.json' and sz > 0:\n"
-      "      with open(p, encoding='utf-8') as f:\n"
-      "        json.load(f)\n"
-      "      rec['json'] = 'OK'\n"
-      "    elif ext == '.csv' and sz > 0:\n"
-      "      with open(p, encoding='utf-8', newline='') as f:\n"
-      "        r = list(csv.reader(f))\n"
-      "      rec['csv_rows'] = len(r)\n"
-      "      rec['csv_cols'] = len(r[0]) if r else 0\n"
-      "  except Exception as e:\n"
-      "    rec['status'] = f'CHECK_FAIL:{type(e).__name__}:{str(e)[:120]}'\n"
-      "  rows.append(rec)\n"
-      "print(json.dumps(rows, indent=2))\n"
-  )
   quoted = " ".join(shlex.quote(p) for p in paths)
-  cmd = f"python3 -c {shlex.quote(py_script)} {quoted}"
+  cmd = f"python3 -B -c {shlex.quote(PREFLIGHT_SCRIPT)} {quoted}"
   try:
     res = await session.exec(cmd, timeout_sec=60)
     out = (res.get("output") or "").strip()
     if res.get("exit_code") == 0 and out:
       return clip(f"Pre-Flight Container Audit:\n{out}", limit=8000)
-    return f"Pre-Flight Container Audit warning (exit {res.get('exit_code')}): {out[:600]}"
+    return (
+        f"Pre-Flight Container Audit warning (exit {res.get('exit_code')}):"
+        f" {out[:600]}"
+    )
   except taskbridge.TaskError as exc:
     return f"Pre-Flight Container Audit skipped: {exc}"
+
+
+@dataclasses.dataclass
+class ModelCompatState:
+  """Tracks adaptive OpenAI-compatible request parameters across a session."""
+
+  token_limit_param: str = "max_completion_tokens"
+  max_output_tokens: int = MAX_OUTPUT_TOKENS
+  effort: str | None = None
+
+  def adapt_bad_request(self, error_text: str) -> bool:
+    """Adapts request parameters when a provider returns HTTP 400."""
+    if (
+        self.token_limit_param == "max_completion_tokens"
+        and "max_completion_tokens" in error_text
+        and UNSUPPORTED_PARAM.search(error_text)
+    ):
+      self.token_limit_param = "max_tokens"
+      return True
+    if self.effort is not None and re.search(
+        r"reasoning[._]effort", error_text, re.I
+    ):
+      self.effort = None
+      return True
+    if not UNSUPPORTED_PARAM.search(error_text) and re.search(
+        r"max_?(?:completion_)?tokens|maxOutputTokens|output tokens",
+        error_text,
+        re.I,
+    ):
+      m_lim = re.search(r"(\d+)\s*\(exclusive\)", error_text)
+      m_stated = re.search(
+          r"at most (\d+)|(\d+), which is the maximum|maximum (?:allowed )?"
+          r"(?:number of )?(?:output|completion) tokens (?:is |of )?(\d+)",
+          error_text,
+          re.I,
+      )
+      if m_lim:
+        new_max = int(m_lim.group(1)) - 1
+      elif m_stated:
+        new_max = int(next(g for g in m_stated.groups() if g))
+      else:
+        new_max = self.max_output_tokens // 2
+      if MIN_OUTPUT_TOKENS <= new_max < self.max_output_tokens:
+        self.max_output_tokens = new_max
+        return True
+    return False
 
 
 async def shorten(
@@ -656,11 +1080,21 @@ async def recover(
     exc: Exception,
     waits: Any,
     until: float,
+    compat: ModelCompatState,
 ) -> bool:
-  """Handles context overflow (400) and transient API/network failures."""
+  """Handles context overflow (400), parameter adaptation (400), and transient errors."""
   status = getattr(exc, "status_code", None)
-  if status == 400 and CONTEXT_FULL.search(str(exc)):
-    return await shorten(session, messages)
+  err_text = str(exc)
+  if status == 400:
+    if CONTEXT_FULL.search(err_text):
+      return await shorten(session, messages)
+    if compat.adapt_bad_request(err_text):
+      await session.log(
+          f"adapted 400 params: param={compat.token_limit_param}"
+          f" max_out={compat.max_output_tokens} effort={compat.effort}"
+      )
+      return True
+    return False
   wait = next(waits, None)
   if wait is None or not (
       status is None or status in (408, 409, 429) or status >= 500
@@ -670,17 +1104,24 @@ async def recover(
   if left is not None and left > until:
     wait = min(wait, left - until)
   await session.log(
-      f"model call failed ({str(exc)[:200]}); retrying in {wait:.0f} s"
+      f"model call failed ({err_text[:200]}); retrying in {wait:.0f} s"
   )
   await asyncio.sleep(max(0.0, wait))
   return True
 
 
 def conversation(
-    system: str, session: taskbridge.Session, prompt: str
+    system: str,
+    session: taskbridge.Session,
+    prompt: str,
+    *,
+    mcp_note: str = "",
 ) -> list[dict[str, Any]]:
   return [
-      {"role": "system", "content": system.format(workdir=session.workdir)},
+      {
+          "role": "system",
+          "content": system.format(workdir=session.workdir, mcp_note=mcp_note),
+      },
       {"role": "user", "content": prompt},
   ]
 
@@ -696,13 +1137,14 @@ async def _default_chat(
     tool_choice: str,
     effort: str | None,
     max_completion_tokens: int,
+    token_limit_param: str = "max_completion_tokens",
 ) -> Any:
   kwargs: dict[str, Any] = {
       "model": model,
       "messages": marked(messages, model),
       "tools": tools,
       "tool_choice": tool_choice,
-      "max_completion_tokens": max_completion_tokens,
+      token_limit_param: max_completion_tokens,
   }
   if effort is not None:
     kwargs["reasoning_effort"] = effort
@@ -714,10 +1156,13 @@ async def run_agent(
     messages: list[dict[str, Any]],
     tools: list[dict[str, Any]],
     until: float,
-    mcp_bindings: dict[str, MCPBinding],
+    mcp_registry: MCPRegistry,
     *,
+    read_only: bool = False,
     final: bool = False,
     deliverable_paths: list[str] | None = None,
+    wrap_up_cap: float = WRAP_UP_SEC,
+    compat: ModelCompatState | None = None,
     chat_fn: ChatFn | None = None,
     model: str | None = None,
     effort: str | None = None,
@@ -725,7 +1170,9 @@ async def run_agent(
 ) -> str:
   """Runs one tool-calling agent role with time-budgeting and premature-exit guard."""
   model_name = model or get_model()
-  eff = get_effort(model_name) if effort is None else effort
+  if compat is None:
+    eff = get_effort(model_name) if effort is None else effort
+    compat = ModelCompatState(effort=eff)
   call_model = chat_fn or _default_chat
 
   nudges, gate_nudges, head = 0, 0, ""
@@ -740,28 +1187,29 @@ async def run_agent(
     if left is None:
       timeout = None
     elif wrap_up:
-      timeout = max(1.0, min(WRAP_UP_SEC, left))
+      timeout = max(1.0, min(wrap_up_cap, left))
     else:
       timeout = max(1.0, left - until)
 
+    call_kwargs: dict[str, Any] = {
+        "model": model_name,
+        "messages": messages,
+        "tools": tools,
+        "tool_choice": "none" if wrap_up else "auto",
+        "effort": compat.effort,
+        "max_completion_tokens": compat.max_output_tokens,
+    }
+    if call_model is _default_chat:
+      call_kwargs["token_limit_param"] = compat.token_limit_param
+
     try:
-      reply = await asyncio.wait_for(
-          call_model(
-              model=model_name,
-              messages=messages,
-              tools=tools,
-              tool_choice="none" if wrap_up else "auto",
-              effort=eff,
-              max_completion_tokens=MAX_OUTPUT_TOKENS,
-          ),
-          timeout,
-      )
+      reply = await asyncio.wait_for(call_model(**call_kwargs), timeout)
     except asyncio.TimeoutError:
       if wrap_up:
-        return head or session.final_message
+        return visible(head) or session.final_message
       continue
     except Exception as exc:  # pylint: disable=broad-exception-caught
-      if await recover(session, messages, exc, waits, until):
+      if await recover(session, messages, exc, waits, until, compat):
         continue
       raise
 
@@ -779,9 +1227,12 @@ async def run_agent(
     choice = reply.choices[0]
     message = choice.message
     cut = choice.finish_reason == "length"
-    text = head + (message.content or "")
-    if final and text.strip():
-      session.final_message = text.strip()
+    raw_text = head + (message.content or "")
+    vis_text = visible(raw_text)
+    if final and vis_text and (
+        not looks_unfinished(vis_text) or not session.final_message
+    ):
+      session.final_message = vis_text
 
     # Preserve provider fields (e.g. Gemini thought_signature) verbatim.
     turn = (
@@ -797,8 +1248,8 @@ async def run_agent(
         messages.append(turn)
 
       # Standard empty / cut-off reply nudge
-      if not wrap_up and (cut or not message.content) and nudges < MAX_NUDGES:
-        nudges, head = nudges + 1, text
+      if not wrap_up and (cut or not vis_text) and nudges < MAX_NUDGES:
+        nudges, head = nudges + 1, raw_text
         messages.append({
             "role": "user",
             "content": (
@@ -810,16 +1261,17 @@ async def run_agent(
         continue
 
       # Anti-Premature-Exit & Deliverable-Presence Gate (Worker only)
+      gate_margin = min(60.0, max(15.0, wrap_up_cap / 2.0))
       if (
           final
           and not wrap_up
           and gate_nudges < MAX_GATE_NUDGES
-          and (left is None or left - until >= 60)
+          and (left is None or left - until >= gate_margin)
       ):
         missing = await check_deliverables_exist(
             session, deliverable_paths or []
         )
-        unfinished = looks_unfinished(text)
+        unfinished = looks_unfinished(vis_text)
         if missing or unfinished:
           gate_nudges += 1
           nudges, head = 0, ""
@@ -849,14 +1301,20 @@ async def run_agent(
           })
           continue
 
-      return text
+      return vis_text
 
     nudges, head = 0, ""
     messages.append(turn)
     for call in turn["tool_calls"]:
       fn = call["function"]
       await session.log(f"{fn['name']} {str(fn.get('arguments', ''))[:200]}")
-      content = await run_tool(session, fn, mcp_bindings)
+      content = await run_tool(
+          session,
+          fn,
+          mcp_registry,
+          read_only=read_only,
+          until=until,
+      )
       messages.append({
           "role": "tool",
           "tool_call_id": call["id"],
@@ -879,36 +1337,53 @@ async def solve(
 ) -> str:
   """Executes the 4-stage PE-Gate workflow for a task session."""
   total = session.time_left()
+  # Scale wrap-up & step margins down smoothly on short smoke/MCP tasks while
+  # preserving full 240s/120s margins on 6-hour PLE tasks.
+  eff_wrap_up = (
+      float(WRAP_UP_SEC)
+      if total is None
+      else min(float(WRAP_UP_SEC), max(15.0, total * 0.12))
+  )
+  eff_min_step = (
+      float(MIN_STEP_SEC)
+      if total is None
+      else min(float(MIN_STEP_SEC), max(15.0, total * 0.08))
+  )
 
   def until(share: float) -> float:
     return 0.0 if total is None else total * share
 
   def time_for(wrap_up_threshold: float) -> bool:
     left = session.time_left()
-    return left is None or (left - wrap_up_threshold) >= MIN_STEP_SEC
+    return left is None or (left - wrap_up_threshold) >= eff_min_step
 
-  mcp_bindings = await discover_mcp_tools(session)
-  all_tools = CORE_TOOLS + [b.schema for b in mcp_bindings.values()]
-  ro_tools = CORE_READ_ONLY + [
-      b.schema for b in mcp_bindings.values() if b.read_only
-  ]
+  model_name = model or get_model()
+  compat = ModelCompatState(
+      effort=get_effort(model_name) if effort is None else effort
+  )
+
+  mcp_registry = await discover_mcp_tools(session)
+  all_tools, worker_mcp_note = mcp_registry.tools_for(read_only=False)
+  ro_tools, ro_mcp_note = mcp_registry.tools_for(read_only=True)
 
   task = session.instruction
 
   # Stage 1: Contract Planner (read-only)
   plan = await run_agent(
       session,
-      conversation(PLANNER_SYSTEM, session, task),
+      conversation(PLANNER_SYSTEM, session, task, mcp_note=ro_mcp_note),
       ro_tools,
       until(1.0 - PLAN_SHARE),
-      mcp_bindings,
+      mcp_registry,
+      read_only=True,
       final=False,
+      wrap_up_cap=eff_wrap_up,
+      compat=compat,
       chat_fn=chat_fn,
-      model=model,
-      effort=effort,
+      model=model_name,
       retry_waits=retry_waits,
   )
-  deliverable_paths = extract_deliverable_paths(plan, task)
+  deliverable_paths = extract_deliverable_paths(plan, task, session.workdir)
   await session.log(
       f"contract deliverables={deliverable_paths} | plan={plan[:800]}"
   )
@@ -918,18 +1393,21 @@ async def solve(
       WORKER_SYSTEM,
       session,
       f"{task}\n\n## Engineering Contract\n{plan}",
+      mcp_note=worker_mcp_note,
   )
   summary = await run_agent(
       session,
       work_msgs,
       all_tools,
       until(CHECK_SHARE),
-      mcp_bindings,
+      mcp_registry,
+      read_only=False,
       final=True,
       deliverable_paths=deliverable_paths,
+      wrap_up_cap=eff_wrap_up,
+      compat=compat,
       chat_fn=chat_fn,
-      model=model,
-      effort=effort,
+      model=model_name,
       retry_waits=retry_waits,
   )
 
@@ -950,22 +1428,26 @@ async def solve(
     )
     verdict = await run_agent(
         session,
-        conversation(VERIFIER_SYSTEM, session, review_prompt),
+        conversation(
+            VERIFIER_SYSTEM, session, review_prompt, mcp_note=ro_mcp_note
+        ),
         ro_tools,
         check_threshold,
-        mcp_bindings,
+        mcp_registry,
+        read_only=True,
         final=False,
+        wrap_up_cap=eff_wrap_up,
+        compat=compat,
         chat_fn=chat_fn,
-        model=model,
-        effort=effort,
+        model=model_name,
         retry_waits=retry_waits,
     )
     await session.log(f"checker round {round_idx}: {verdict[:1000]}")
 
-    if verdict.strip("*_.` \r\n\t").upper() in ("", "PASS"):
+    if visible(verdict).strip("*_.` \r\n\t").upper() in ("", "PASS"):
       break
 
-    if not time_for(WRAP_UP_SEC):
+    if not time_for(eff_wrap_up):
       break
 
     work_msgs.append({
@@ -984,13 +1466,15 @@ async def solve(
             session,
             work_msgs,
             all_tools,
-            WRAP_UP_SEC,
-            mcp_bindings,
+            eff_wrap_up,
+            mcp_registry,
+            read_only=False,
             final=True,
             deliverable_paths=deliverable_paths,
+            wrap_up_cap=eff_wrap_up,
+            compat=compat,
             chat_fn=chat_fn,
-            model=model,
-            effort=effort,
+            model=model_name,
             retry_waits=retry_waits,
         )
         or summary
