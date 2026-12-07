@@ -1,29 +1,18 @@
-# Submission template: Pi on Claude Opus 5.5
+# PE-Gate Harness (`pe-gate-harness`) — Kaggle PLE
 
-A working entry for the Physical-Engineering’s Last Exam harness competition: the [Pi](https://github.com/badlogic/pi-mono) coding agent calling `google-cloud/claude-opus-5-5`.
+A model-agnostic, 4-stage Professional-Engineering (PE) QA/QC agent harness for **Physical-Engineering's Last Exam (PLE)** built on the official `taskbridge` serve protocol.
 
-## Use it
+## Architecture
 
-1. Click **Use this template**. Public works. Make it private if you add a `.env` with API keys or want to keep your code to yourself, and install the [PLE-submission](https://github.com/apps/ple-submission) app on it.
-2. Clone it next to the competition repository and set `name` in `submission.yaml`.
-3. From the competition repository, check the entry and run the dev set (a `google-cloud` model needs a local proxy, see `docs/models.md`):
-   ```bash
-   uv run python -m kit check ../your-repo
-   uv run python eval/run.py ../your-repo     # writes artifacts/
-   ```
-4. Commit everything, `artifacts/` included, push, and submit the commit on the competition site.
+1. **Contract Planner (Read-Only + Read-Only MCP, 10% time budget):** Inspects primary task files and outputs an Engineering Contract (`## DELIVERABLES`, `## HARD_CONSTRAINTS`, `## DATA_AND_METHOD`, `## INDEPENDENT_VERIFICATION_CHECKS`).
+2. **Originator / Worker (Full Tools + Dynamic MCP + Anti-Premature-Exit Gate):** Computes with Python, packages a valid feasible deliverable early before secondary optimization, and is guarded by a deterministic Deliverable-Presence & Unfinished-Intent Gate (`check_deliverables_exist` + `looks_unfinished`) to prevent 0-deliverable premature exits.
+3. **Deterministic Pre-Flight Container Audit (0 LLM tokens):** Validates file existence, byte size, ZIP/DOCX/XLSX archive integrity, Python syntax (`py_compile`), JSON validity, and CSV dimensions before invoking the Checker LLM.
+4. **Independent Fresh-Context PE Checker + Bounded Fix Loop (Read-Only, up to 2 rounds):** Reviews deliverables in a brand-new conversation with zero Originator history (eliminating shared-context confirmation bias) to catch `G=0` hard-constraint violations (`s = 0.4p + 0.6 G O'`).
 
-`artifacts/` already holds a dev-set run of Pi on Claude Opus 5.5 over all 29 dev tasks, so the template can be submitted unchanged. Once you change anything, `name` included, step 3 replaces it with your harness's run.
+## Model Portability
 
-## Files
+Configured for `google-cloud/gemini-4-neon` in `submission.yaml` and portable across all 11 `google-cloud/*` models (Claude prompt-cache markers, Gemini `thought_signature` preservation, adaptive `reasoning_effort`) as well as local OpenAI-compatible endpoints (e.g., Ollama `qwen3:8b`, `gemma3:4b`) via `MODEL_NAME` / `OPENAI_BASE_URL` with zero code changes.
 
-| File | Purpose |
-|---|---|
-| `submission.yaml` | The model, and the install and start commands |
-| `serve.py` | The WebSocket endpoint: hands each task to `harness.solve` |
-| `harness.py` | Runs Pi on each task. Edit `NOTE` (prompt), `THINKING`, or `UNKNOWN_MODEL` (limits for a model Pi doesn't know) |
-| `task-tools.ts` | Points Pi's `read`, `write`, `edit` and `bash` tools at the task container |
-| `taskbridge.py` | The competition protocol |
-| `package.json`, `package-lock.json` | Pi 1.1.0 and every package it uses, pinned. To upgrade, edit `package.json`, run `npm install --package-lock-only`, commit both |
-| `artifacts/` | The dev-set artifacts the portal grades, one folder per dev task |
-| `AGENTS.md` | The full rules, for a coding agent working on your entry |
+## License
+
+Apache-2.0 (`LICENSE`).

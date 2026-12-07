@@ -1,4 +1,4 @@
-# Copyright 2026 Google LLC
+# Copyright 2026 Dream02 Squad (Apache-2.0)
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Entrypoint that serves `harness.solve` over the serve protocol on `$PORT`."""
+"""Entrypoint serving `harness.solve` over the PLE serve protocol on `$PORT`."""
 
 import harness
 import taskbridge

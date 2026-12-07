@@ -1,4 +1,4 @@
-# Copyright 2026 Google LLC
+# Copyright 2026 Dream02 Squad (Apache-2.0)
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -12,10 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-name: my-harness
-model_api: google-cloud/claude-opus-5-5
+name: pe-gate-harness
+model_api: google-cloud/gemini-4-neon
 install: >-
-  npm ci --prefix {src} --no-fund --no-audit
-  && uv venv --python 3.12 /opt/harness/venv
+  uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
