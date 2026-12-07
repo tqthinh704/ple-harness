@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""PE-Gate Harness v2.4: Contract-Planned, Pre-Flight Audited, Fresh-Context Verified.
+"""PE-Gate Harness v2.5: Contract-Planned, Pre-Flight Audited, Fresh-Context Verified.
 
 Four-stage, model-agnostic engineering harness built for Physical-Engineering's
 Last Exam (PLE) over `taskbridge`:
@@ -24,23 +24,25 @@ Last Exam (PLE) over `taskbridge`:
 2. Originator / Worker (full tools + Hybrid Direct/Catalog MCP + Anti-Premature-Exit Gate):
    Executes calculations via code, checkpoints a valid minimum-viable
    deliverable package before deep optimization, guards against binary
-   `write_file` corruption, no-op `edit_file` thrashing, and repeated failing
-   tool loops (`[HARNESS LOOP BREAKER]`), and enforces a deterministic
-   Deliverable-Presence & Unfinished-Intent Gate so the agent cannot silently
-   abandon a task with zero deliverables.
+   `write_file`/`edit_file` corruption, protocol NUL-byte errors, no-op
+   `edit_file` thrashing, and repeated failing tool loops (`[HARNESS LOOP BREAKER]`),
+   and enforces a deterministic Deliverable-Presence & Unfinished-Intent Gate
+   so the agent cannot silently abandon a task with zero deliverables.
 3. Deterministic Zero-Write Pre-Flight Container Audit (0 model tokens):
    Runs a zero-disk-write container audit over contracted deliverables:
    existence, non-zero bytes, ZIP/DOCX/XLSX integrity & zero-byte members,
-   Excel formula-error scans (#REF!, #DIV/0!, #VALUE!, #NAME?, #N/A, #NUM!)
-   both standalone and inside ZIPs, DOCX/Markdown unresolved placeholder scans,
-   IFC/DXF/PDF structural framing, in-memory Python syntax compilation (no
-   `__pycache__` pollution), JSON/CSV validation, plus deterministic VETO of
-   erroneous Checker `PASS` verdicts whenever hard structural defects remain.
+   Excel formula-error (#REF!, #DIV/0!, #VALUE!, #NAME?, #N/A, #NUM!, #NULL!,
+   #SPILL!, #CALC!) and uncached-formula scans both standalone and inside ZIPs,
+   DOCX body+header+footer XML run-joined placeholder scans, nested ZIP
+   JSON/CSV/PY/PDF/IFC/DXF checks, in-memory Python syntax compilation (no
+   `__pycache__` pollution), plus structural JSON Pre-Flight VETO of erroneous
+   Checker `PASS` verdicts whenever hard structural defects remain.
 4. Independent Fresh-Context PE Checker + Bounded Fix Loop (read-only):
    Starts a clean conversation with zero Worker trace to prevent shared-context
    confirmation bias, independently recomputes governing constraints and checks
    all deliverables, and either replies `PASS` or returns numbered `[CRITICAL]`
-   / `[MAJOR]` defects for targeted remediation (up to `MAX_FIX_ROUNDS`).
+   / `[MAJOR]` defects for targeted remediation (up to `MAX_FIX_ROUNDS`, with
+   protected Round-2 verification budget on long tasks).
 
 Cross-model portability: native OpenAI tool calling by default, with automatic
 HTTP 400 fallback to structured `<tool_call>` prompt-based tool execution for
@@ -431,6 +433,15 @@ class MCPRegistry:
     )
     return base + list(MCP_CATALOG_TOOLS), note
 
+  def resolve(self, name: str) -> MCPBinding | None:
+    """Resolves either an exposed catalog name or a unique raw MCP tool name."""
+    if name in self.bindings:
+      return self.bindings[name]
+    matches = [b for b in self.bindings.values() if b.tool_name == name]
+    if len(matches) == 1:
+      return matches[0]
+    return None
+
   def find(self, query: str, *, read_only: bool) -> str:
     """Finds MCP tools matching `query` within the caller's allowed scope."""
     allowed = {
@@ -471,7 +482,20 @@ def _slug(text: str, limit: int = 24) -> str:
   return cleaned[:limit]
 
 
-def _is_readonly_mcp(tool_name: str, description: str) -> bool:
+def _is_readonly_mcp(
+    tool_name: str,
+    description: str,
+    annotations: dict[str, Any] | None = None,
+) -> bool:
+  if isinstance(annotations, dict):
+    ro_hint = annotations.get("readOnlyHint")
+    dest_hint = annotations.get("destructiveHint")
+    if dest_hint is True:
+      return False
+    if ro_hint is True:
+      return True
+    if ro_hint is False:
+      return False
   tlow = tool_name.lower()
   low = f"{tool_name} {description}".lower()
   tokens = set(re.split(r"[^a-z0-9]+", tlow))
@@ -555,7 +579,7 @@ async def discover_mcp_tools(
           description=desc,
           input_schema=input_schema,
           schema=openai_schema,
-          read_only=_is_readonly_mcp(tname, desc),
+          read_only=_is_readonly_mcp(tname, desc, t.get("annotations")),
       )
 
   schemas_json_len = (
@@ -621,7 +645,7 @@ def extract_deliverable_paths(
   seen: set[str] = set()
 
   def _add(raw_path: str) -> None:
-    p = raw_path.strip("`\"'()[]<>,;:")
+    p = raw_path.strip("`\"'()[]<>,;:*")
     if not p or len(p) < 3 or " " in p:
       return
     if p.endswith("/") or "*" in p or "{" in p or "}" in p:
@@ -651,9 +675,9 @@ def extract_deliverable_paths(
       stripped = line.strip()
       if not stripped:
         continue
-      # First check leading bullet item before `|` (handles relative paths like `- hello.txt | ...`)
+      # First check leading bullet item before `|` (handles relative/bold paths like `- **hello.txt** | ...`)
       lead = re.match(
-          r"^(?:[-*]|\d+\.)\s+`?([A-Za-z0-9._/\-]+\.[A-Za-z0-9]{1,8})`?",
+          r"^(?:[-*]|\d+\.)\s+(?:\*\*|__)?`?([A-Za-z0-9._/\-]+\.[A-Za-z0-9]{1,8})`?(?:\*\*|__)?",
           stripped,
       )
       if lead:
@@ -749,6 +773,9 @@ async def run_tool(
 
   try:
     if name == "bash":
+      cmd = args["command"]
+      if not isinstance(cmd, str) or not cmd or "\x00" in cmd:
+        return "error: bash command must be a non-empty string without NUL bytes"
       cap = int(session.limits.get("exec_timeout_sec") or 600)
       left = session.time_left()
       if left is not None:
@@ -760,14 +787,17 @@ async def run_tool(
           and not isinstance(req_timeout, bool)
           else min(cap, 120)
       )
-      result = await session.exec(args["command"], timeout_sec=timeout)
+      result = await session.exec(cmd, timeout_sec=timeout)
       status = f"exit code {result['exit_code']}"
       if result.get("timed_out"):
         status += " (TIMED OUT)"
       return clip(f"{status}\n{result['output']}")
 
     if name == "read_file":
-      target = resolve_path(args["path"], session.workdir)
+      raw_path = args["path"]
+      if not isinstance(raw_path, str) or "\x00" in raw_path:
+        return "error: path must be a valid string without NUL bytes"
+      target = resolve_path(raw_path, session.workdir)
       raw_bytes = await session.read_file(target)
       if b"\x00" in raw_bytes[:8192]:
         return (
@@ -792,7 +822,10 @@ async def run_tool(
     if name == "write_file":
       if read_only:
         return "error: write_file is not allowed in read-only role"
-      target = resolve_path(args["path"], session.workdir)
+      raw_path = args["path"]
+      if not isinstance(raw_path, str) or "\x00" in raw_path:
+        return "error: path must be a valid string without NUL bytes"
+      target = resolve_path(raw_path, session.workdir)
       ext = posixpath.splitext(target)[1].lower()
       if ext in BINARY_WRITE_EXTS:
         return (
@@ -808,7 +841,17 @@ async def run_tool(
     if name == "edit_file":
       if read_only:
         return "error: edit_file is not allowed in read-only role"
-      target = resolve_path(args["path"], session.workdir)
+      raw_path = args["path"]
+      if not isinstance(raw_path, str) or "\x00" in raw_path:
+        return "error: path must be a valid string without NUL bytes"
+      target = resolve_path(raw_path, session.workdir)
+      ext = posixpath.splitext(target)[1].lower()
+      if ext in BINARY_WRITE_EXTS:
+        return (
+            f"error: {target} is a binary archive/document format ({ext});"
+            " do NOT use edit_file on binary formats — regenerate it via bash"
+            " with python3."
+        )
       old_text = args["old_text"]
       new_text = args["new_text"]
       replace_all = bool(args.get("replace_all", False))
@@ -820,7 +863,13 @@ async def run_tool(
             " inspect the actual failure and supply a genuinely different"
             " new_text."
         )
-      raw = (await session.read_file(target)).decode("utf-8", "replace")
+      raw_bytes = await session.read_file(target)
+      if b"\x00" in raw_bytes[:8192]:
+        return (
+            f"error: {target} is a binary file ({len(raw_bytes)} bytes);"
+            " do NOT use edit_file on binary files — modify it via bash/python3."
+        )
+      raw = raw_bytes.decode("utf-8", "replace")
       count = raw.count(old_text)
       if count == 0:
         return f"error: old_text not found in {target}"
@@ -850,9 +899,9 @@ async def run_tool(
         tool_args = json.loads(tool_args)
       if not isinstance(tool_args, dict):
         return "error: mcp_call arguments must be a JSON object"
-      if target_tool not in mcp_registry.bindings:
+      binding = mcp_registry.resolve(target_tool)
+      if binding is None:
         return f"error: no MCP tool named {target_tool!r}; use mcp_find"
-      binding = mcp_registry.bindings[target_tool]
       if read_only and not binding.read_only:
         return (
             f"error: MCP tool {target_tool!r} is write-capable and blocked in"
@@ -904,12 +953,13 @@ async def check_deliverables_exist(
 PREFLIGHT_SCRIPT = r"""
 import csv, io, json, os, re, sys, zipfile
 
-EXCEL_ERR_RE = re.compile(r"(?:^|[>\"'])(#REF!|#DIV/0!|#VALUE!|#NAME\?|#N/A|#NUM!)(?:$|[<\"'])")
+EXCEL_ERR_RE = re.compile(r"(?:^|[>\"'])(#REF!|#DIV/0!|#VALUE!|#NAME\?|#N/A|#NUM!|#NULL!|#SPILL!|#CALC!)(?:$|[<\"'])")
 PLACEHOLDER_RE = re.compile(r"\[(?:TBD|TODO|INSERT[^\]]*)\]|<<[^>]{2,40}>>", re.I)
 
 def scan_xlsx_bytes(data):
     errs = []
     sheets = []
+    uncached = 0
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
         bad = zf.testzip()
         if bad is not None:
@@ -921,27 +971,44 @@ def scan_xlsx_bytes(data):
                 found = sorted(set(EXCEL_ERR_RE.findall(txt)))
                 if found:
                     errs.append(f"{os.path.basename(name)}:{','.join(found)}")
+                for cm in re.finditer(r"<c\b[^>]*>(.*?)</c>", txt, re.S):
+                    inner = cm.group(1)
+                    if "<f" in inner and "<v>" not in inner and "<v " not in inner:
+                        uncached += 1
     out = {"xlsx_sheets": len(sheets)}
     if errs:
         out["excel_formula_errors"] = errs[:10]
+    if uncached:
+        out["uncached_formula_cells"] = uncached
     return out
+
+def _docx_xml_text(xml):
+    paras = re.findall(r"<w:p\b[^>]*>(.*?)</w:p>", xml, re.S)
+    if paras:
+        return "\n".join(re.sub(r"<[^>]+>", "", p) for p in paras)
+    return re.sub(r"<[^>]+>", " ", xml)
 
 def scan_docx_bytes(data):
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
         bad = zf.testzip()
         if bad is not None:
             return {"status": f"CORRUPT_DOCX:{bad}"}
-        if "word/document.xml" not in zf.namelist():
+        names = zf.namelist()
+        if "word/document.xml" not in names:
             return {"status": "DOCX_MISSING_DOCUMENT_XML"}
-        xml = zf.read("word/document.xml").decode("utf-8", "replace")
-    plain = re.sub(r"<[^>]+>", " ", xml)
-    words = len(plain.split())
-    ph = sorted(set(PLACEHOLDER_RE.findall(plain)))[:8]
+        doc_xml = zf.read("word/document.xml").decode("utf-8", "replace")
+        words = len(re.sub(r"<[^>]+>", " ", doc_xml).split())
+        ph_set = set()
+        for xn in names:
+            if re.match(r"word/(?:document|header\d*|footer\d*)\.xml$", xn):
+                part_xml = doc_xml if xn == "word/document.xml" else zf.read(xn).decode("utf-8", "replace")
+                joined = _docx_xml_text(part_xml)
+                ph_set.update(PLACEHOLDER_RE.findall(joined))
     out = {"docx_words": words}
     if words < 10:
         out["warning"] = "NEAR_EMPTY_DOCX"
-    if ph:
-        out["unresolved_placeholders"] = ph
+    if ph_set:
+        out["unresolved_placeholders"] = sorted(ph_set)[:8]
     return out
 
 rows = []
@@ -967,13 +1034,13 @@ for p in sys.argv[1:]:
                 if zeros:
                     rec["zero_byte_members"] = zeros[:10]
                 nested_warnings = []
-                for info in infos[:40]:
+                for info in infos[:100]:
                     if info.is_dir() or info.file_size == 0 or info.file_size > 20_000_000:
                         continue
                     mext = os.path.splitext(info.filename)[1].lower()
                     if mext == ".xlsx":
                         r = scan_xlsx_bytes(zf.read(info.filename))
-                        if "excel_formula_errors" in r or r.get("status"):
+                        if "excel_formula_errors" in r or "uncached_formula_cells" in r or r.get("status"):
                             nested_warnings.append({info.filename: r})
                     elif mext == ".docx":
                         r = scan_docx_bytes(zf.read(info.filename))
@@ -984,6 +1051,28 @@ for p in sys.argv[1:]:
                         ph = sorted(set(PLACEHOLDER_RE.findall(txt)))[:5]
                         if ph:
                             nested_warnings.append({info.filename: {"unresolved_placeholders": ph}})
+                    elif mext == ".json":
+                        try:
+                            json.loads(zf.read(info.filename).decode("utf-8"))
+                        except Exception as je:
+                            nested_warnings.append({info.filename: {"status": f"CHECK_FAIL:{type(je).__name__}:{str(je)[:80]}"}})
+                    elif mext == ".py":
+                        try:
+                            compile(zf.read(info.filename).decode("utf-8"), info.filename, "exec")
+                        except Exception as pe:
+                            nested_warnings.append({info.filename: {"status": f"CHECK_FAIL:{type(pe).__name__}:{str(pe)[:80]}"}})
+                    elif mext == ".pdf":
+                        raw = zf.read(info.filename)
+                        if not raw.startswith(b"%PDF-"):
+                            nested_warnings.append({info.filename: {"status": "INVALID_PDF_HEADER"}})
+                    elif mext == ".ifc":
+                        txt = zf.read(info.filename).decode("utf-8", "replace")
+                        if not ("ISO-10303-21;" in txt[:512] and "END-ISO-10303-21;" in txt[-512:]):
+                            nested_warnings.append({info.filename: {"status": "IFC_FRAMING_ERROR"}})
+                    elif mext == ".dxf":
+                        txt = zf.read(info.filename).decode("utf-8", "replace")
+                        if "EOF" not in txt[-128:]:
+                            nested_warnings.append({info.filename: {"status": "DXF_MISSING_EOF"}})
                 if nested_warnings:
                     rec["nested_warnings"] = nested_warnings[:10]
         elif ext == ".xlsx":
@@ -1031,6 +1120,8 @@ for p in sys.argv[1:]:
                 txt = f.read()
             rec["dxf_eof_ok"] = "EOF" in txt[-128:]
             rec["dxf_sections"] = txt.count("\nSECTION\n") + (1 if txt.startswith("0\nSECTION\n") else 0)
+            if not rec["dxf_eof_ok"]:
+                rec["status"] = "DXF_MISSING_EOF"
         elif ext in (".md", ".txt"):
             with open(p, encoding="utf-8", errors="replace") as f:
                 txt = f.read()
@@ -1047,15 +1138,70 @@ print(json.dumps(rows, indent=2))
 
 PREFLIGHT_HARD_DEFECT_RE = re.compile(
     r'"status"\s*:\s*"(?:MISSING|EMPTY|CORRUPT_|CHECK_FAIL:|IFC_FRAMING_ERROR'
-    r'|INVALID_PDF_HEADER|DOCX_MISSING_DOCUMENT_XML)'
-    r'|"(?:excel_formula_errors|unresolved_placeholders|zero_byte_members'
-    r'|nested_warnings)"',
+    r'|INVALID_PDF_HEADER|DOCX_MISSING_DOCUMENT_XML|DXF_MISSING_EOF)'
+    r'|"(?:excel_formula_errors|uncached_formula_cells|unresolved_placeholders'
+    r'|zero_byte_members|nested_warnings)"',
 )
+
+_HARD_STATUS_PREFIXES = (
+    "MISSING",
+    "EMPTY",
+    "CORRUPT_",
+    "CHECK_FAIL:",
+    "IFC_FRAMING_ERROR",
+    "INVALID_PDF_HEADER",
+    "DOCX_MISSING_DOCUMENT_XML",
+    "DXF_MISSING_EOF",
+)
+_HARD_DEFECT_KEYS = (
+    "excel_formula_errors",
+    "uncached_formula_cells",
+    "unresolved_placeholders",
+    "zero_byte_members",
+    "nested_warnings",
+)
+
+
+def parse_preflight_defects(audit_report: str) -> list[str]:
+  """Structurally extracts hard structural defects from a Pre-Flight Audit report."""
+  text = (audit_report or "").strip()
+  if not text:
+    return []
+  start = text.find("[")
+  end = text.rfind("]")
+  if start != -1 and end > start:
+    try:
+      rows = json.loads(text[start : end + 1])
+      if isinstance(rows, list):
+        defects: list[str] = []
+        for row in rows:
+          if not isinstance(row, dict):
+            continue
+          path = str(row.get("path") or "<unknown>")
+          status = str(row.get("status") or "")
+          if any(status.startswith(pref) for pref in _HARD_STATUS_PREFIXES):
+            defects.append(f"{path}: status={status}")
+          for key in _HARD_DEFECT_KEYS:
+            val = row.get(key)
+            if val:
+              hint = (
+                  " (recalculate workbook via LibreOffice headless so"
+                  " data_only=True readers see cached values)"
+                  if key == "uncached_formula_cells"
+                  else ""
+              )
+              defects.append(f"{path}: {key}={val}{hint}")
+        return defects
+    except ValueError:
+      pass
+  if PREFLIGHT_HARD_DEFECT_RE.search(text):
+    return ["Pre-Flight Audit output flagged hard structural defect(s)."]
+  return []
 
 
 def preflight_has_hard_defects(audit_report: str) -> bool:
   """Returns True when deterministic Pre-Flight Audit detected a hard structural defect."""
-  return bool(PREFLIGHT_HARD_DEFECT_RE.search(audit_report or ""))
+  return bool(parse_preflight_defects(audit_report))
 
 
 async def preflight_audit(
@@ -1464,7 +1610,21 @@ async def run_agent(
           getattr(details, "cached_tokens", 0) or 0,
       )
 
-    choice = reply.choices[0]
+    choices = getattr(reply, "choices", None) or []
+    if not choices:
+      if not wrap_up and nudges < MAX_NUDGES:
+        nudges += 1
+        await session.log(
+            f"empty reply.choices from {model_name}; nudge #{nudges}"
+        )
+        messages.append({
+            "role": "user",
+            "content": "Continue and finish with your complete answer.",
+        })
+        continue
+      return visible(head) or session.final_message
+
+    choice = choices[0]
     message = choice.message
     cut = choice.finish_reason == "length"
     raw_text = head + (message.content or "")
@@ -1745,21 +1905,31 @@ async def solve(
         "",
         "PASS",
     )
-    if checker_passed and not preflight_has_hard_defects(audit_report):
+    hard_defects = parse_preflight_defects(audit_report)
+    if checker_passed and not hard_defects:
       break
     if checker_passed:
       await session.log(
           f"round {round_idx}: deterministic Pre-Flight Audit VETOED Checker PASS"
+          f" ({len(hard_defects)} defect(s))"
+      )
+      defect_lines = "\n".join(
+          f"{i}. [CRITICAL / G=0 RISK] {d}"
+          for i, d in enumerate(hard_defects, 1)
       )
       verdict = (
-          "1. [CRITICAL / G=0 RISK] Deterministic Pre-Flight Container Audit"
-          " detected hard structural defect(s) (missing/empty/corrupt file,"
-          " Excel formula error, or unresolved placeholder). Fix every"
-          " flagged issue in the Pre-Flight Audit below before finishing."
+          "Deterministic Pre-Flight Container Audit detected hard structural"
+          " defect(s) that override Checker PASS:\n"
+          f"{defect_lines}\n"
+          "Fix every flagged issue before finishing."
       )
 
     if not time_for(eff_wrap_up):
       break
+
+    # Remove any stale WRAP_UP_MSG left at the tail if Stage 2 timed out on wrap-up
+    if work_msgs and work_msgs[-1] == WRAP_UP_MSG:
+      work_msgs.pop()
 
     work_msgs.append({
         "role": "user",
@@ -1772,12 +1942,24 @@ async def solve(
             " summary."
         ),
     })
+    # Reserve room for Round 2 verification on long tasks without starving short ones.
+    left_now = session.time_left()
+    r2_reserve = max(eff_wrap_up, until(CHECK_SHARE / 4.0))
+    fix_until = (
+        r2_reserve
+        if (
+            round_idx < MAX_FIX_ROUNDS
+            and left_now is not None
+            and (left_now - r2_reserve) >= eff_min_step
+        )
+        else eff_wrap_up
+    )
     summary = (
         await run_agent(
             session,
             work_msgs,
             all_tools,
-            eff_wrap_up,
+            fix_until,
             mcp_registry,
             read_only=False,
             final=True,
