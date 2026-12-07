@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""PE-Gate Harness v2.7: Contract-Planned, Pre-Flight Audited, Fresh-Context Verified.
+"""PE-Gate Harness v2.8: Contract-Planned, Pre-Flight Audited, Fresh-Context Verified.
 
 Four-stage, model-agnostic engineering harness built for Physical-Engineering's
 Last Exam (PLE) over `taskbridge`:
@@ -25,13 +25,16 @@ Last Exam (PLE) over `taskbridge`:
 2. Originator / Worker (full tools + Hybrid Direct/Catalog MCP + Anti-Premature-Exit Gate):
    Executes calculations via code, checkpoints a valid minimum-viable
    deliverable package before deep optimization, validates `.py`/`.json`
-   syntax in-memory immediately on `write_file`/`edit_file` (with numbered
-   context lines on error), guards against binary `write_file`/`edit_file`
-   corruption, protocol NUL-byte errors, no-op `edit_file` thrashing,
-   single-line `read_file` crawls, and consecutive/alternating/same-binary
-   failing tool loops (`[HARNESS LOOP BREAKER]` + missing-binary/offline-module
-   hints), and enforces a deterministic Deliverable-Presence & Unfinished-Intent
-   Gate so the agent cannot silently abandon a task with zero deliverables.
+   syntax & executable-statement presence in-memory immediately on
+   `write_file`/`edit_file` (with numbered context lines on error), guards
+   against binary `write_file`/`edit_file` corruption, protocol NUL-byte
+   errors, no-op `edit_file` thrashing, single-line `read_file` crawls,
+   inline `python3 -c` one-liner thrashing, workdir-relative path doubling
+   (`work/...` inside `/work`), and consecutive/alternating/same-binary
+   failing tool loops (`[HARNESS LOOP BREAKER]` with duplicate-call circuit
+   breaker + missing-binary/offline-module hints), and enforces a deterministic
+   Deliverable-Presence & Unfinished-Intent Gate so the agent cannot silently
+   abandon a task with zero deliverables.
 3. Deterministic Zero-Write Pre-Flight Container Audit (0 model tokens):
    Runs a shell-safe zlib+base64 zero-disk-write container audit over
    contracted + instruction-specified deliverables: existence, non-zero bytes,
@@ -39,9 +42,11 @@ Last Exam (PLE) over `taskbridge`:
    #DIV/0!, #VALUE!, #NAME?, #N/A, #NUM!, #NULL!, #SPILL!, #CALC!) and
    uncached-formula scans both standalone and inside ZIPs, DOCX
    body+header+footer XML run-joined placeholder scans, nested ZIP
-   JSON/CSV/PY/PDF/IFC/DXF checks, in-memory Python syntax compilation (no
-   `__pycache__` pollution), plus structural JSON Pre-Flight VETO of erroneous
-   Checker `PASS` verdicts whenever hard structural defects remain.
+   JSON/CSV/PY/PDF/IFC/DXF checks, in-memory Python AST syntax & executable
+   statement-count checks (catching comment-only stubs and single-line `echo`
+   literal `\\n` scripts with zero `__pycache__` pollution), plus structural
+   JSON Pre-Flight VETO of erroneous Checker `PASS` verdicts whenever hard
+   structural defects remain.
 4. Independent Fresh-Context PE Checker + Bounded Fix Loop (read-only):
    Starts a clean conversation with zero Worker trace to prevent shared-context
    confirmation bias, independently recomputes governing constraints and checks
@@ -784,12 +789,26 @@ def _format_mcp_result(res: dict[str, Any]) -> str:
   return text
 
 
+def _count_py_statements(tree: ast.AST) -> int:
+  """Counts non-docstring top-level executable statements in a Python AST."""
+  body = getattr(tree, "body", [])
+  return sum(
+      1
+      for node in body
+      if not (
+          isinstance(node, ast.Expr)
+          and isinstance(getattr(node, "value", None), ast.Constant)
+          and isinstance(node.value.value, str)
+      )
+  )
+
+
 def _validate_written_text(target: str, text: str) -> str:
-  """In-memory syntax validation for written/edited `.py` and `.json` files."""
+  """In-memory syntax & statement validation for written/edited `.py` and `.json` files."""
   ext = posixpath.splitext(target)[1].lower()
   if ext == ".py":
     try:
-      compile(text, target, "exec")
+      tree = ast.parse(text, filename=target)
     except SyntaxError as exc:
       lines = text.splitlines()
       ln = exc.lineno or 1
@@ -803,6 +822,18 @@ def _validate_written_text(target: str, text: str) -> str:
           f"\n[HARNESS SYNTAX ERROR] {target} failed Python compile"
           f" ({type(exc).__name__}: {exc.msg} at line {ln}):\n{ctx}\n"
           "Fix the indentation/syntax error immediately before continuing."
+      )
+    if text.strip() and _count_py_statements(tree) == 0:
+      hint = (
+          " (detected literal `\\n` on a single comment line — write real"
+          " multi-line newlines)"
+          if len(text.splitlines()) <= 1 and "\\n" in text
+          else ""
+      )
+      return (
+          f"\n[HARNESS SYNTAX ERROR] {target} contains 0 executable Python"
+          f" statements (comment/docstring-only stub){hint}. Write real"
+          " executable Python code before continuing."
       )
   elif ext == ".json":
     try:
@@ -1030,10 +1061,16 @@ async def check_deliverables_exist(
 # Pure in-memory, zero-disk-write Pre-Flight Audit script executed inside the
 # task container. Never writes `__pycache__` or temp files next to deliverables.
 PREFLIGHT_SCRIPT = r"""
-import csv, io, json, os, re, sys, zipfile
+import ast, csv, io, json, os, re, sys, zipfile
 
 EXCEL_ERR_RE = re.compile(r"(?:^|[>\"'])(#REF!|#DIV/0!|#VALUE!|#NAME\?|#N/A|#NUM!|#NULL!|#SPILL!|#CALC!)(?:$|[<\"'])")
 PLACEHOLDER_RE = re.compile(r"\[(?:TBD|TODO|INSERT[^\]]*)\]|<<[^>]{2,40}>>", re.I)
+
+def _py_stmt_count(tree):
+    return sum(
+        1 for n in tree.body
+        if not (isinstance(n, ast.Expr) and isinstance(getattr(n, "value", None), ast.Constant) and isinstance(n.value.value, str))
+    )
 
 def scan_xlsx_bytes(data):
     errs = []
@@ -1137,7 +1174,10 @@ for p in sys.argv[1:]:
                             nested_warnings.append({info.filename: {"status": f"CHECK_FAIL:{type(je).__name__}:{str(je)[:80]}"}})
                     elif mext == ".py":
                         try:
-                            compile(zf.read(info.filename).decode("utf-8"), info.filename, "exec")
+                            psrc = zf.read(info.filename).decode("utf-8")
+                            ptree = ast.parse(psrc, filename=info.filename)
+                            if _py_stmt_count(ptree) == 0:
+                                nested_warnings.append({info.filename: {"status": "EMPTY_PY_NO_STATEMENTS", "py_lines": len(psrc.splitlines())}})
                         except Exception as pe:
                             nested_warnings.append({info.filename: {"status": f"CHECK_FAIL:{type(pe).__name__}:{str(pe)[:80]}"}})
                     elif mext == ".pdf":
@@ -1163,9 +1203,16 @@ for p in sys.argv[1:]:
         elif ext == ".py":
             with open(p, encoding="utf-8") as f:
                 src = f.read()
-            compile(src, p, "exec")
+            tree = ast.parse(src, filename=p)
+            stmts = _py_stmt_count(tree)
+            lines_n = len(src.splitlines())
             rec["py_syntax"] = "OK"
-            rec["py_lines"] = len(src.splitlines())
+            rec["py_lines"] = lines_n
+            rec["py_stmts"] = stmts
+            if stmts == 0:
+                rec["status"] = "EMPTY_PY_NO_STATEMENTS"
+                if lines_n <= 1 and "\\n" in src:
+                    rec["py_literal_backslash_n"] = True
         elif ext == ".json":
             with open(p, encoding="utf-8") as f:
                 json.load(f)
@@ -1216,8 +1263,9 @@ print(json.dumps(rows, indent=2))
 
 
 PREFLIGHT_HARD_DEFECT_RE = re.compile(
-    r'"status"\s*:\s*"(?:MISSING|EMPTY|CORRUPT_|CHECK_FAIL:|IFC_FRAMING_ERROR'
-    r'|INVALID_PDF_HEADER|DOCX_MISSING_DOCUMENT_XML|DXF_MISSING_EOF)'
+    r'"status"\s*:\s*"(?:MISSING|EMPTY|EMPTY_PY_NO_STATEMENTS|CORRUPT_|CHECK_FAIL:'
+    r'|IFC_FRAMING_ERROR|INVALID_PDF_HEADER|DOCX_MISSING_DOCUMENT_XML'
+    r'|DXF_MISSING_EOF)'
     r'|"(?:excel_formula_errors|uncached_formula_cells|unresolved_placeholders'
     r'|zero_byte_members|nested_warnings)"',
 )
@@ -1259,7 +1307,15 @@ def parse_preflight_defects(audit_report: str) -> list[str]:
           path = str(row.get("path") or "<unknown>")
           status = str(row.get("status") or "")
           if any(status.startswith(pref) for pref in _HARD_STATUS_PREFIXES):
-            defects.append(f"{path}: status={status}")
+            sh = (
+                " (Python file has 0 executable statements — likely a comment"
+                " stub or `echo` with literal `\\n` turning the file into one"
+                " comment line; rewrite a real multi-line script using"
+                " `write_file`)"
+                if status == "EMPTY_PY_NO_STATEMENTS"
+                else ""
+            )
+            defects.append(f"{path}: status={status}{sh}")
           for key in _HARD_DEFECT_KEYS:
             val = row.get(key)
             if val:
@@ -1379,7 +1435,7 @@ def build_prompt_tools_note(tools: list[dict[str, Any]]) -> str:
       "\n\n## Tool-Calling Protocol (Prompt Mode)",
       "To invoke a tool, emit one or more blocks using this EXACT XML+JSON format:",
       "<tool_call>",
-      '{"name": "tool_name", "arguments": {"param": "value"}}',
+      '{"name": "read_file", "arguments": {"path": "/real/container/path"}}',
       "</tool_call>",
   ]
   if has_write:
@@ -1733,6 +1789,14 @@ def _bash_binary_head(args_json: str) -> str:
   return posixpath.basename(cmd.split()[0].strip("'\""))
 
 
+INLINE_PY_CMD_RE = re.compile(r"\bpython3?\s+-c\b")
+INLINE_PY_ERR_RE = re.compile(
+    r"SyntaxError|IndentationError|unexpected EOF while looking for matching"
+    r"|syntax error near unexpected token|unterminated string literal",
+    re.I,
+)
+
+
 def _loop_breaker_hint(
     name: str,
     args_json: str,
@@ -1741,6 +1805,8 @@ def _loop_breaker_hint(
     *,
     read_only: bool = False,
     same_bin_fails: int = 0,
+    inline_py_streak: int = 0,
+    workdir: str = "",
 ) -> str:
   """Returns concise loop-breaking and missing-tool diagnostics."""
   tips: list[str] = []
@@ -1759,7 +1825,11 @@ def _loop_breaker_hint(
     )
 
   if name == "bash":
-    if OFFLINE_NET_CMD_RE.search(args_json):
+    try:
+      raw_cmd = str(json.loads(args_json).get("command") or "")
+    except (ValueError, AttributeError):
+      raw_cmd = args_json
+    if OFFLINE_NET_CMD_RE.search(raw_cmd):
       if triggered_loop or "exit code 0" not in content:
         tips.append(
             "This container has NO internet access (egress=none): apt/curl/"
@@ -1768,7 +1838,7 @@ def _loop_breaker_hint(
             " instead."
         )
     if CMD_NOT_FOUND_RE.search(content):
-      if re.search(r"/(?:usr|bin|opt|local)/[^\s\"']*python", args_json):
+      if re.search(r"/(?:usr|bin|opt|local)/[^\s\"']*python", raw_cmd):
         tips.append(
             "Hardcoded Python path not found in this container; invoke plain"
             " `python3` via PATH (or check `command -v python3`)."
@@ -1785,7 +1855,8 @@ def _loop_breaker_hint(
           " (egress=none); use Python 3 stdlib (`zipfile`, `xml.etree`, `csv`,"
           " `json`, `math`) or check available packages."
       )
-    if "SyntaxError" in content and "-c" in args_json:
+    is_inline_py = bool(INLINE_PY_CMD_RE.search(raw_cmd))
+    if is_inline_py and INLINE_PY_ERR_RE.search(content):
       if read_only:
         tips.append(
             "You are in a read-only role (`write_file` is unavailable): use a"
@@ -1794,9 +1865,24 @@ def _loop_breaker_hint(
         )
       else:
         tips.append(
-            "Multi-line Python loops/blocks fail in single-line `python3 -c`;"
-            " write a script file with `write_file` (e.g. `/tmp/run.py`) and"
-            " execute `python3 /tmp/run.py`."
+            "Multi-line Python loops/blocks fail in single-line `python3 -c`"
+            " due to shell quoting/indentation; write a script file with"
+            " `write_file` (e.g. `/tmp/run.py`) and execute `python3 /tmp/run.py`."
+        )
+    elif not read_only and is_inline_py and inline_py_streak >= 3:
+      tips.append(
+          f"You ran inline `python3 -c` {inline_py_streak} times recently."
+          " Stop iterating on fragile one-liners; write a clean script with"
+          " `write_file` (e.g. `/tmp/run.py`) and run `python3 /tmp/run.py` to"
+          " generate the deliverable files on disk."
+      )
+    if workdir and workdir.startswith("/") and len(workdir.strip("/")) >= 2:
+      wrel = workdir.strip("/").split("/")[0]
+      if re.search(rf"(?:^|[\s'\"=><]){re.escape(wrel)}/", raw_cmd):
+        tips.append(
+            f"Your command used relative path `{wrel}/...` while bash already"
+            f" runs inside `{workdir}` (resolving to `{workdir}/{wrel}/...`)."
+            f" Use absolute `/{wrel}/...` or `./...` instead."
         )
 
   if read_only and triggered_loop:
@@ -1840,8 +1926,13 @@ async def run_agent(
   waits = iter(retry_waits)
   recent_sigs: list[tuple[str, str]] = []
   recent_failed_bins: list[str] = []
+  recent_inline_py: list[bool] = []
   tiny_read_path = ""
   tiny_read_streak = 0
+  last_sig: tuple[str, str] | None = None
+  last_failed = False
+  last_err_snippet = ""
+  consecutive_fail_streak = 0
 
   while True:
     left = session.time_left()
@@ -1999,13 +2090,63 @@ async def run_agent(
     nudges, head = 0, ""
     tool_turns += 1
 
+    def _call_sig(fn_obj: dict[str, Any]) -> tuple[str, str]:
+      cname = str(fn_obj.get("name") or "").split("<|")[0].strip()
+      raw_a = fn_obj.get("arguments") or "{}"
+      try:
+        parsed_a = json.loads(raw_a)
+        if isinstance(parsed_a, dict):
+          return (cname, json.dumps(parsed_a, sort_keys=True, allow_nan=False))
+      except (TypeError, ValueError):
+        pass
+      return (cname, str(raw_a))
+
+    def _is_failed_output(cname: str, out_text: str) -> bool:
+      if out_text.startswith("error:"):
+        return True
+      if cname == "bash" and not out_text.startswith("exit code 0"):
+        return True
+      return False
+
     def _record_and_hint(fn_obj: dict[str, Any], out_text: str) -> str:
       nonlocal tiny_read_path, tiny_read_streak
-      sig = (str(fn_obj.get("name") or ""), str(fn_obj.get("arguments") or ""))
+      nonlocal last_sig, last_failed, last_err_snippet, consecutive_fail_streak
+      sig = _call_sig(fn_obj)
       recent_sigs.append(sig)
       if len(recent_sigs) > 6:
         del recent_sigs[:-6]
       rep_count = sum(1 for s in recent_sigs if s == sig)
+      failed = _is_failed_output(sig[0], out_text)
+      if sig == last_sig and failed and last_failed:
+        consecutive_fail_streak += 1
+      elif failed:
+        last_sig = sig
+        last_failed = True
+        consecutive_fail_streak = 1
+      else:
+        last_sig = sig
+        last_failed = False
+        consecutive_fail_streak = 0
+      if failed:
+        last_err_snippet = " | ".join(
+            ln.strip() for ln in out_text.splitlines()[:2] if ln.strip()
+        )[:220]
+      else:
+        last_err_snippet = ""
+
+      is_inline_py = False
+      if sig[0] == "bash":
+        try:
+          is_inline_py = bool(
+              INLINE_PY_CMD_RE.search(str(json.loads(sig[1]).get("command") or ""))
+          )
+        except (ValueError, AttributeError):
+          is_inline_py = False
+      recent_inline_py.append(is_inline_py)
+      if len(recent_inline_py) > 6:
+        del recent_inline_py[:-6]
+      inline_py_streak = sum(1 for x in recent_inline_py if x)
+
       bin_fails = 0
       extra_hint = ""
       if sig[0] == "read_file":
@@ -2056,8 +2197,43 @@ async def run_agent(
               rep_count,
               read_only=read_only,
               same_bin_fails=bin_fails,
+              inline_py_streak=inline_py_streak,
+              workdir=session.workdir,
           )
       )
+
+    async def _exec_with_guards(fn_obj: dict[str, Any]) -> str:
+      nonlocal consecutive_fail_streak
+      sig = _call_sig(fn_obj)
+      if (
+          last_failed
+          and sig == last_sig
+          and consecutive_fail_streak >= 2
+      ):
+        consecutive_fail_streak += 1
+        role_tip = (
+            "Emit your concise contract or verification verdict now."
+            if read_only
+            else (
+                "Create or fix the target file with `write_file`/`edit_file`,"
+                " or run a genuinely different command first."
+            )
+        )
+        return (
+            f"[HARNESS LOOP BREAKER — DUPLICATE CALL BLOCKED] You invoked"
+            f" `{sig[0]}` with identical failing arguments"
+            f" {consecutive_fail_streak} times in a row without modifying any"
+            f" file. Previous error: {last_err_snippet or 'non-zero exit'}. "
+            + role_tip
+        )
+      out_text = await run_tool(
+          session,
+          fn_obj,
+          mcp_registry,
+          read_only=read_only,
+          until=until,
+      )
+      return _record_and_hint(fn_obj, out_text)
 
     if prompt_calls:
       turn.pop("tool_calls", None)
@@ -2066,14 +2242,7 @@ async def run_agent(
       for call in prompt_calls:
         fn = call["function"]
         await session.log(f"{fn['name']} {str(fn.get('arguments', ''))[:200]}")
-        content = await run_tool(
-            session,
-            fn,
-            mcp_registry,
-            read_only=read_only,
-            until=until,
-        )
-        content = _record_and_hint(fn, content)
+        content = await _exec_with_guards(fn)
         response_blocks.append(
             f"<tool_response name=\"{fn['name']}\">\n{content}\n</tool_response>"
         )
@@ -2092,14 +2261,7 @@ async def run_agent(
     for call in turn["tool_calls"]:
       fn = call["function"]
       await session.log(f"{fn['name']} {str(fn.get('arguments', ''))[:200]}")
-      content = await run_tool(
-          session,
-          fn,
-          mcp_registry,
-          read_only=read_only,
-          until=until,
-      )
-      content = _record_and_hint(fn, content)
+      content = await _exec_with_guards(fn)
       messages.append({
           "role": "tool",
           "tool_call_id": call["id"],
